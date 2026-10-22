@@ -177,6 +177,9 @@ class AppWindow(QMainWindow):
         apps_view = self._content_stack.widget(apps_idx)
         apps_view.new_application_requested.connect(lambda: self._open_wizard(None))
         apps_view.open_application_requested.connect(self._open_wizard)
+        apps_view.clone_application_requested.connect(
+            lambda aid: self._open_wizard(None, clone_from=aid)
+        )
 
     def reload_views(self):
         """Rebuild views after the underlying db file has been swapped by a sync."""
@@ -288,7 +291,7 @@ class AppWindow(QMainWindow):
             self._close_wizard()
         self._content_stack.setCurrentIndex(row)
 
-    def _open_wizard(self, application_id: int | None):
+    def _open_wizard(self, application_id: int | None, clone_from: int | None = None):
         from ui.wizard.wizard import WizardWidget
 
         if self._main_stack.count() > 1:
@@ -300,6 +303,7 @@ class AppWindow(QMainWindow):
             db=self.db,
             db_path=self.db.db_path,
             application_id=application_id,
+            clone_from=clone_from,
         )
         wizard.closed.connect(self._close_wizard)
         self._wizard_widget = wizard

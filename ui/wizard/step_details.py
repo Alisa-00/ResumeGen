@@ -126,21 +126,41 @@ class _ReferralDialog(QDialog):
 class StepDetails(QWidget):
     next_requested = Signal(dict)
 
-    def __init__(self, db: Database, application: dict | None = None, parent=None):
+    def __init__(
+        self,
+        db: Database,
+        application: dict | None = None,
+        parent=None,
+        *,
+        clone_source: dict | None = None,
+    ):
         super().__init__(parent)
         self.db = db
+        self._is_clone = clone_source is not None
+        if clone_source is not None:
+            application = self._clone_prefill(clone_source)
         self._application = application
 
         outer = QVBoxLayout(self)
         outer.setContentsMargins(48, 32, 48, 32)
         outer.setSpacing(16)
 
-        outer.addWidget(section_title("New Application — Step 1 of 2"))
-        outer.addWidget(
-            QLabel(
-                "Fill in the job details and choose a profile to base this resume on."
+        if clone_source is not None:
+            outer.addWidget(section_title("Clone Application — Step 1 of 2"))
+            outer.addWidget(
+                QLabel(
+                    f"Based on: {clone_source['company_name']} — "
+                    f"{clone_source['position_name']}. The tailored resume is "
+                    "carried over; enter the new job details."
+                )
             )
-        )
+        else:
+            outer.addWidget(section_title("New Application — Step 1 of 2"))
+            outer.addWidget(
+                QLabel(
+                    "Fill in the job details and choose a profile to base this resume on."
+                )
+            )
         outer.addWidget(hline())
 
         form = QFormLayout()
@@ -242,6 +262,15 @@ class StepDetails(QWidget):
             self._on_profile_changed(self.f_profile.currentIndex())
 
     # ------------------------------------------------------------------
+
+    @staticmethod
+    def _clone_prefill(source: dict) -> dict:
+        """Step-1 prefill from a cloned application, minus job-specific fields."""
+        keywords = source.get("keyword_list") or source.get("extra_keywords") or "[]"
+        return {
+            "profile_id": source.get("profile_id"),
+            "extra_keywords": keywords,
+        }
 
     def _load_profiles(self, selected_id: int | None = None):
         self.f_profile.clear()

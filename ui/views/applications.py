@@ -840,6 +840,7 @@ class _DetailsPanel(QWidget):
 class ApplicationsView(QWidget):
     new_application_requested = Signal()
     open_application_requested = Signal(int)
+    clone_application_requested = Signal(int)
 
     def __init__(self, db: Database, parent=None):
         super().__init__(parent)
@@ -879,12 +880,15 @@ class ApplicationsView(QWidget):
         top.addStretch()
         new_btn = primary_btn("+ New Application")
         open_btn = primary_btn("Open Selected")
+        clone_btn = primary_btn("Clone Selected")
         del_btn = danger_btn("Delete Selected")
         new_btn.clicked.connect(self.new_application_requested)
         open_btn.clicked.connect(self._on_open)
+        clone_btn.clicked.connect(self._on_clone)
         del_btn.clicked.connect(self._on_delete)
         top.addWidget(new_btn)
         top.addWidget(open_btn)
+        top.addWidget(clone_btn)
         top.addWidget(del_btn)
         main_layout.addLayout(top)
 
@@ -1029,6 +1033,15 @@ class ApplicationsView(QWidget):
         app_id = self._selected_app_id()
         if app_id:
             self.open_application_requested.emit(app_id)
+        else:
+            QMessageBox.information(
+                self, "No selection", "Click a card to select it first."
+            )
+
+    def _on_clone(self):
+        app_id = self._selected_app_id()
+        if app_id:
+            self.clone_application_requested.emit(app_id)
         else:
             QMessageBox.information(
                 self, "No selection", "Click a card to select it first."

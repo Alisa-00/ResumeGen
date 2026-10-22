@@ -29,12 +29,14 @@ class WizardWidget(QWidget):
         db: Database,
         db_path: Path,
         application_id: int | None = None,
+        clone_from: int | None = None,
         parent=None,
     ):
         super().__init__(parent)
         self.db = db
         self.db_path = db_path
         self.application_id = application_id
+        self._clone_from = clone_from
 
         self._stack = QStackedWidget()
         QVBoxLayout(self).addWidget(self._stack)
@@ -42,7 +44,8 @@ class WizardWidget(QWidget):
 
         existing = db.get_application(application_id) if application_id else None
 
-        self._step1 = StepDetails(db, existing)
+        clone_source = db.get_application(clone_from) if clone_from else None
+        self._step1 = StepDetails(db, existing, clone_source=clone_source)
         self._step1.next_requested.connect(self._on_next)
         self._stack.addWidget(self._step1)
 
@@ -70,16 +73,27 @@ class WizardWidget(QWidget):
         # Extract referrals before saving (they're not stored in job_application table)
         referrals = job_data.pop("referrals", [])
 
-        self.application_id = self.db.upsert_application(
-            profile_id=job_data["profile_id"],
-            status_id=status_id,
-            position_name=job_data["position_name"],
-            company_name=job_data["company_name"],
-            date_applied=job_data.get("date_applied"),
-            extra_keywords=json.dumps(job_data.get("extra_kw_ids", [])),
-            job_posting_url=job_data.get("job_posting_url", ""),
-            id=self.application_id,
-        )
+        if self._clone_from and self.application_id is None:
+            self.application_id = self.db.clone_application(
+                source_id=self._clone_from,
+                company_name=job_data["company_name"],
+                position_name=job_data["position_name"],
+                profile_id=job_data["profile_id"],
+                keyword_ids_json=json.dumps(job_data.get("extra_kw_ids", [])),
+                job_posting_url=job_data.get("job_posting_url", ""),
+                status_id=status_id,
+            )
+        else:
+            self.application_id = self.db.upsert_application(
+                profile_id=job_data["profile_id"],
+                status_id=status_id,
+                position_name=job_data["position_name"],
+                company_name=job_data["company_name"],
+                date_applied=job_data.get("date_applied"),
+                extra_keywords=json.dumps(job_data.get("extra_kw_ids", [])),
+                job_posting_url=job_data.get("job_posting_url", ""),
+                id=self.application_id,
+            )
         job_data["status_id"] = status_id
 
         # Save referrals now that we have the application_id

@@ -1046,6 +1046,68 @@ class Database:
             ),
         )
 
+    def clone_application(
+        self,
+        source_id: int,
+        company_name: str,
+        position_name: str,
+        profile_id: int,
+        keyword_ids_json: str,
+        job_posting_url: str,
+        status_id: int,
+    ) -> int:
+        """Create a new application carrying over the source's tailored resume state.
+
+        Job-specific fields (company, position, URL, posting description, PDF path)
+        and referrals are not copied. Bullet overrides are.
+        """
+        from datetime import date as _date
+
+        if self.get_application(source_id) is None:
+            raise ValueError(f"[CLONE] Source application {source_id} not found")
+
+        today = _date.today().strftime("%Y-%m-%d")
+        with self.transaction():
+            new_id = self.execute(
+                """INSERT INTO job_application
+                   (profile_id, status_id, position_name, company_name,
+                    date_created, date_applied, date_last_updated,
+                    extra_keywords, keyword_list, job_posting_url,
+                    section_order, sections_enabled, selected_summary_id,
+                    summary_text_override, contact_override, websites_override,
+                    experience_overrides, included_experiences, included_education,
+                    included_projects, included_languages, included_bullets,
+                    education_overrides)
+                   SELECT ?, ?, ?, ?, ?, ?, ?, ?, ?, ?,
+                    section_order, sections_enabled, selected_summary_id,
+                    summary_text_override, contact_override, websites_override,
+                    experience_overrides, included_experiences, included_education,
+                    included_projects, included_languages, included_bullets,
+                    education_overrides
+                   FROM job_application WHERE id=?""",
+                (
+                    profile_id,
+                    status_id,
+                    position_name,
+                    company_name,
+                    today,
+                    today,
+                    today,
+                    keyword_ids_json,
+                    keyword_ids_json,
+                    job_posting_url,
+                    source_id,
+                ),
+            )
+            self.execute(
+                """INSERT INTO application_bullet_override
+                   (application_id, bullet_point_id, text)
+                   SELECT ?, bullet_point_id, text
+                   FROM application_bullet_override WHERE application_id=?""",
+                (new_id, source_id),
+            )
+        return new_id
+
     def delete_application(self, id: int) -> None:
         self.execute("DELETE FROM job_application WHERE id=?", (id,))
 
