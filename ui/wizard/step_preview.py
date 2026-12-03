@@ -364,7 +364,7 @@ class _ContactContent(QWidget):
         for key, label, placeholder in [
             ("name", "Name", "Full name"),
             ("email", "Email", "email@example.com"),
-            ("phone", "Phone", "+1 555 000 0000"),
+            ("phone", "Phone", ""),
             ("location", "Location", "City, Country"),
         ]:
             row = QHBoxLayout()
