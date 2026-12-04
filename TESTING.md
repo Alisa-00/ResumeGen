@@ -111,28 +111,32 @@ in the terminal.
 
 ---
 
-#### Open issue W1 — window geometry glitch
-Surfaced while running A1 and A2. **Not a regression from this round's changes.**
+#### Issue W1 — window geometry glitch (FIXED)
+Surfaced while running A1 and A2. Not a regression from that round's changes.
 
 **Symptoms:** the window size "weirds out" (a) when navigating from the
 Applications view into the wizard, and (b) when clicking the **Download** button
 in the preview step.
 
-**Investigation:**
-- None of this round's diffs touch window geometry — no `resize` / `showMaximized`
-  / `showNormal` / `setFixedSize` / size-policy / splitter changes were made.
-  `_download` only writes the file and sets a status label; it cannot resize the
-  window. So this is a **pre-existing UI/layout quirk**, independent of
-  S1/S2/S3/H1/dead-code/M3/M1/M2/L6.
-- Likely contributing factors for a future fix (not yet confirmed against a live
-  GUI): the app runs `showMaximized()` (`main.py:240`) while child widgets set
-  large minimum widths (`step_preview.py:99` `setMinimumWidth(400)`,
-  `applications.py:438` `setMinimumWidth(420)`, etc.) and the embedded `QPdfView`
-  reports a page-sized `sizeHint`; when the `QStackedWidget` swaps pages the
-  top-level window may re-fit to those hints.
+**Root cause** (reproduced on headless Wayland/sway, see §7): two layout minimums
+forced the top-level window to grow.
+- (a) `StepDetails` (wizard step 1) was a long form with no scroll area, so its
+  minimum height was ~1000 px at the app's 22 pt font. `QStackedWidget` uses the
+  largest minimum of *all* its pages, so the window could not be shorter than that
+  even on the preview step. At 1366×768 the compositor gave the window 743 px and
+  Qt laid it out 1000 px tall: the bottom of the preview was cut off.
+- (b) after Download the status label read `Downloaded: <long file name>`; a
+  QLabel's minimum width is its full text, so the header row widened the window
+  (1303 → 1646 px wide, measured).
+- The `AppWindow.resizeEvent` screen clamp could not help: Qt never resizes a
+  window below its minimum size.
 
-**Next step:** triage as a standalone UI bug (out of scope for the fixes this doc
-verifies). No code change made yet.
+**Fix:** `StepDetails` content sits in a `QScrollArea`; the preview header's
+title and status labels may shrink (`setMinimumWidth(1)`); the download status
+reads "Downloaded" with the full path as a tooltip. Window minimum went from
+1299×1000 to 1129×142. Verified on Wayland: a floating 1280×720 window keeps its
+size through open wizard → Download → Back → New Application, and at 1366×768
+both wizard steps fit (step 1 scrolls).
 
 ---
 
@@ -239,3 +243,35 @@ JSON line per pipeline stage to `~/.resume_orchestrator_perf.log` (override with
 Benchmark pitfall: never wait with `QTest.qWait` in a harness. PySide holds the
 GIL while it sleeps, which starves the render worker about 50× (the bench and
 tests use a real `QEventLoop`).
+
+---
+
+## 7. Testing on Wayland (headless, no screen needed)
+
+Needs `sway grim wtype` (Fedora: `sudo dnf install sway grim wtype`). PySide6
+already bundles the Qt Wayland plugin.
+
+```bash
+# 1. headless compositor (throwaway config)
+printf 'output HEADLESS-1 resolution 1920x1080\nxwayland disable\n' > /tmp/sway-test.conf
+WLR_BACKENDS=headless WLR_RENDERER=pixman WLR_LIBINPUT_NO_DEVICES=1 sway -c /tmp/sway-test.conf &
+export WAYLAND_DISPLAY=wayland-1 SWAYSOCK=$(ls $XDG_RUNTIME_DIR/sway-ipc.*)
+
+# 2. the app, forced onto Wayland (no XWayland fallback); use a throwaway HOME
+#    so ~/.resume_orchestrator (your real DB path) is untouched
+HOME=/tmp/rg-home QT_QPA_PLATFORM=wayland uv run python main.py &
+
+# 3. drive and inspect
+wtype -s 500 -d 125 "typed text"   # real keystrokes (virtual-keyboard protocol)
+grim shot.png                      # screenshot of the output
+swaymsg -t get_tree                # window rect as the compositor sees it
+swaymsg output HEADLESS-1 resolution 1366x768   # laptop-size screen
+swaymsg '[app_id=python3] floating enable, resize set 1280 720'
+```
+
+Verified this way (Dec 2026): server-side decorations, typing into a bullet with
+`wtype` updates the preview on every keystroke (38/38 keys rendered and painted,
+keypress→paint p95 26 ms, max loop lag 14 ms), save flushed on Back, Download,
+and W1 above. Note: each `wtype` call uploads a fresh keymap and its first
+keystroke can be dropped; start with `wtype -s 500 ...`. This is a `wtype` quirk,
+not an app issue (a real keyboard is unaffected).

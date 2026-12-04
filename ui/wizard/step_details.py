@@ -5,7 +5,7 @@ Wizard step 1: job details + profile + extra keywords + job posting URL + referr
 
 from __future__ import annotations
 
-from PySide6.QtCore import Signal
+from PySide6.QtCore import Qt, Signal
 from PySide6.QtWidgets import (
     QWidget,
     QVBoxLayout,
@@ -17,6 +17,8 @@ from PySide6.QtWidgets import (
     QLineEdit,
     QPushButton,
     QDialog,
+    QFrame,
+    QScrollArea,
 )
 
 from db.database import Database
@@ -141,7 +143,19 @@ class StepDetails(QWidget):
             application = self._clone_prefill(clone_source)
         self._application = application
 
-        outer = QVBoxLayout(self)
+        # The form scrolls so its height never sets the window's minimum size;
+        # the wizard's QStackedWidget would apply it on the preview step too.
+        content = QWidget()
+        scroll = QScrollArea()
+        scroll.setWidgetResizable(True)
+        scroll.setFrameShape(QFrame.Shape.NoFrame)
+        scroll.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
+        scroll.setWidget(content)
+        host = QVBoxLayout(self)
+        host.setContentsMargins(0, 0, 0, 0)
+        host.addWidget(scroll)
+
+        outer = QVBoxLayout(content)
         outer.setContentsMargins(48, 32, 48, 32)
         outer.setSpacing(16)
 

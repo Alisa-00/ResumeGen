@@ -1526,9 +1526,13 @@ class StepPreview(QWidget):
             f"<b>{self.job_data['position_name']}</b> @ {self.job_data['company_name']}"
         )
         title.setStyleSheet("font-size: 20px; color: #cdd6f4;")
+        # Header labels clip instead of widening the window (long company
+        # names, long status messages).
+        title.setMinimumWidth(1)
 
         self._status_lbl = QLabel("Ready")
         self._status_lbl.setStyleSheet("color: #a6adc8; font-size: 16px;")
+        self._status_lbl.setMinimumWidth(1)
 
         save_btn = primary_btn("Save Application")
         dl_btn = primary_btn("↓ Download PDF")
@@ -2049,4 +2053,5 @@ class StepPreview(QWidget):
                 "UPDATE job_application SET resume_pdf_path=? WHERE id=?",
                 (str(out_path), self.application_id),
             )
-        self._status_lbl.setText(f"Downloaded: {out_path.name}")
+        self._status_lbl.setText("Downloaded")
+        self._status_lbl.setToolTip(str(out_path))
