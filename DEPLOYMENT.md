@@ -6,7 +6,7 @@ This document covers deploying and testing the **sync component** of ResumeGen. 
 
 ResumeGen has two components:
 
-1. **Local-first desktop app** — PySide6 + stdlib SQLite (WAL) + Jinja2 + WeasyPrint. Fully functional standalone; sync is optional and off by default.
+1. **Local-first desktop app** — PySide6 + stdlib SQLite (WAL) + Typst (PDF rendering). Fully functional standalone; sync is optional and off by default.
 2. **Sync component** — cross-machine sync built on **SpacetimeDB**:
    - `server/` — a Rust → WASM SpacetimeDB module (`server/src/lib.rs`): two tables (`snapshot`, `snapshot_chunk`), two reducers (`push_snapshot`, `push_chunk`), row-level security scoping rows to the owning SpacetimeDB `Identity`.
    - `sync/` — stdlib-only Python client and engine. Whole-database gzipped snapshot sync, last-write-wins, chunked at 128 KB. Reads go through SpacetimeDB's one-off SQL HTTP endpoint (`POST /v1/database/{module}/sql`), writes through reducer calls (`POST /v1/database/{module}/call/{reducer}`), authenticated with a static bearer identity token.

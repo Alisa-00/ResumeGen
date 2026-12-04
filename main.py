@@ -17,6 +17,7 @@ _SHUTDOWN_PUSH_TIMEOUT = 10.0
 from PySide6.QtWidgets import QApplication, QFileDialog, QMessageBox, QWidget
 
 from db.database import Database
+from perf import trace
 from ui.ui import AppWindow
 from sync.config import SyncConfig
 from sync.engine import SyncEngine
@@ -246,6 +247,12 @@ def main():
     window = AppWindow(db=db, engine=engine)
     window.showMaximized()
     window.start_initial_sync()  # best-effort background pull
+
+    if trace.enabled():
+        from perf.qt_probe import EventLoopLagProbe
+
+        lag_probe = EventLoopLagProbe(app)
+        lag_probe.start()
 
     exit_code = app.exec()
 

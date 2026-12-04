@@ -206,3 +206,36 @@ hit.
 `S4` (close-time push UX) and `S5` (surface incompatible-version pull) were
 analysed but **not implemented**, so they have no test cases here. Remaining P3
 quality items (`L4`, `L7`, `L8`, `L9`) are likewise untouched.
+
+## 6. Preview performance & PDF correctness (automated)
+
+Background and numbers: [`docs/perf/preview-baseline.md`](docs/perf/preview-baseline.md).
+
+```bash
+# PDF correctness: A4, reading order, links, embedded fonts, literal user
+# text, and margins (0 mm / small / asymmetric) honoured on every page
+uv run python tests/test_pdf_correctness.py
+
+# Preview scheduling: render on next turn, latest-wins follow-up,
+# deferred save of the rendered state, flush on hide
+uv run python tests/test_preview_scheduling.py
+
+# Stage timings vs the real-time budget (exit 1 if a budget is missed)
+QT_QPA_PLATFORM=offscreen uv run python tools/bench_preview.py
+# ...plus driving the real wizard at 8 and 20 chars/s
+QT_QPA_PLATFORM=offscreen uv run python tools/bench_preview.py --typing --interval 125 50
+```
+
+**Manual check (needs a display):** open an application in the wizard and type
+quickly in a bullet. The preview should follow every keystroke without flashing
+or stutter, and the status should change to "Saved" about 1 s after typing stops.
+Click Back right after typing, then reopen the application: the last edit must
+be there (pending saves flush on Back, hide and close).
+
+**Tracing a real session:** `RESUMEGEN_PERF=1 uv run python main.py` appends one
+JSON line per pipeline stage to `~/.resume_orchestrator_perf.log` (override with
+`RESUMEGEN_PERF_LOG`), plus `loop_lag` events when the UI thread stalls > 2 ms.
+
+Benchmark pitfall: never wait with `QTest.qWait` in a harness. PySide holds the
+GIL while it sleeps, which starves the render worker about 50× (the bench and
+tests use a real `QEventLoop`).

@@ -33,6 +33,7 @@ from PySide6.QtWidgets import (
 
 from db.database import Database
 from pdf.display import PdfPreviewWidget
+from perf import trace
 from ui.widgets import primary_btn, flat_link_btn, small_danger_btn, check_box
 
 SECTION_LABELS = {
@@ -44,7 +45,15 @@ SECTION_LABELS = {
     "projects": "Projects",
     "keywords": "Skills / Keywords",
 }
-DEBOUNCE_MS = 500
+# A change renders on the next event-loop turn (so the several signals one
+# edit can emit collapse into one render). While a render is in flight, further
+# changes only mark the state dirty; when it finishes, one more render runs with
+# the newest state (latest wins, never a queue).
+COALESCE_MS = 0
+# Saves are deferred until the preview has been settled this long. A commit on a
+# real disk is ~2 ms with spikes past 40 ms (fsync), too slow for every keypress
+# on the UI thread. Pending saves are flushed on download, back, hide and close.
+SAVE_IDLE_MS = 1000
 
 
 # ── shared layout helpers ─────────────────────────────────────────────
@@ -81,10 +90,14 @@ class _Task(QRunnable):
         self.fn = fn
         self.args = args
         self.sigs = _Sig()
+        self.perf_token: int | None = None
 
     def run(self):
+        trace.mark("worker_start", self.perf_token)
         try:
-            self.sigs.done.emit(self.fn(*self.args))
+            with trace.bind(self.perf_token):
+                result = self.fn(*self.args)
+            self.sigs.done.emit(result)
         except Exception as e:
             self.sigs.error.emit(str(e))
 
@@ -1463,10 +1476,10 @@ class StepPreview(QWidget):
         self._regen_token = 0
         self._active_tasks: set = set()
 
-        # State tracking for concurrency protection
-        self._is_processing: bool = False
-        self._pending_regen: bool = False
-        self._pending_save: bool = False
+        # Render scheduling (see COALESCE_MS / SAVE_IDLE_MS)
+        self._render_in_flight: bool = False
+        self._dirty: bool = False
+        self._unsaved_state: dict | None = None  # last rendered, not yet saved
 
         self._bullet_overrides: dict[int, str] = {}
         self._app: dict | None = None
@@ -1479,10 +1492,15 @@ class StepPreview(QWidget):
         self._all_profiles = db.get_profiles()
         self._profile_kw_ids = {k["id"] for k in self._resume_data["profile_keywords"]}
 
-        self._debounce = QTimer()
-        self._debounce.setSingleShot(True)
-        self._debounce.setInterval(DEBOUNCE_MS)
-        self._debounce.timeout.connect(self._regenerate)
+        self._render_timer = QTimer(self)
+        self._render_timer.setSingleShot(True)
+        self._render_timer.setInterval(COALESCE_MS)
+        self._render_timer.timeout.connect(self._regenerate)
+
+        self._save_timer = QTimer(self)
+        self._save_timer.setSingleShot(True)
+        self._save_timer.setInterval(SAVE_IDLE_MS)
+        self._save_timer.timeout.connect(self._flush_pending_save)
 
         self._build_ui()
         self._on_change()
@@ -1502,7 +1520,7 @@ class StepPreview(QWidget):
         back = QPushButton("← Back")
         back.setFlat(True)
         back.setStyleSheet("color: #89b4fa;")
-        back.clicked.connect(self.back_requested)
+        back.clicked.connect(self._on_back)
 
         title = QLabel(
             f"<b>{self.job_data['position_name']}</b> @ {self.job_data['company_name']}"
@@ -1514,7 +1532,7 @@ class StepPreview(QWidget):
 
         save_btn = primary_btn("Save Application")
         dl_btn = primary_btn("↓ Download PDF")
-        save_btn.clicked.connect(self._save)
+        save_btn.clicked.connect(lambda: self._save())
         dl_btn.clicked.connect(self._download)
 
         tl.addWidget(back)
@@ -1781,12 +1799,12 @@ class StepPreview(QWidget):
         return None
 
     def _on_change(self):
-        """Called on any section change. Schedules regeneration and subsequent save."""
-        if self._is_processing:
-            self._pending_regen = True
-            return
+        """Called on any section change. Renders as soon as no render is in flight."""
+        trace.mark("key", busy=self._render_in_flight)
+        self._dirty = True
         self._status_lbl.setText("Updating...")
-        self._debounce.start()
+        if not self._render_in_flight and not self._render_timer.isActive():
+            self._render_timer.start()
 
     def _get_state(self) -> dict:
         exp_c = self._section_list.get_content("experience")
@@ -1852,10 +1870,13 @@ class StepPreview(QWidget):
     def _regenerate(self):
         from resume.generator import generate_resume_pdf_for_app
 
-        self._is_processing = True
+        self._dirty = False
+        self._render_in_flight = True
         self._regen_token += 1
         token = self._regen_token
-        s = self._get_state()
+        trace.mark("render_start", token)
+        with trace.span("get_state", token):
+            s = self._get_state()
         task = _Task(
             generate_resume_pdf_for_app,
             self.db_path,
@@ -1877,52 +1898,68 @@ class StepPreview(QWidget):
             s["websites_override"],
             s["summary_text_override"],
         )
+        task.perf_token = token
         self._active_tasks.add(task)
         task.sigs.done.connect(
-            lambda pdf, t=token, tk=task: self._on_regen_done(pdf, t, tk)
+            lambda pdf, t=token, tk=task, st=s: self._on_regen_done(pdf, t, tk, st)
         )
         task.sigs.error.connect(lambda msg, tk=task: self._on_regen_error(msg, tk))
         QThreadPool.globalInstance().start(task)
 
-    def _on_regen_done(self, pdf_bytes: bytes, token: int, task):
-        """PDF success - update preview, then chain save to DB."""
+    def _render_next_if_dirty(self) -> None:
+        self._render_in_flight = False
+        if self._dirty:
+            self._render_timer.start()
+
+    def _on_regen_done(self, pdf_bytes: bytes, token: int, task, state: dict):
+        """PDF success - update preview; schedule a save of the rendered state."""
+        trace.mark("ui_recv", token)
         self._active_tasks.discard(task)
-        if token != self._regen_token:
-            self._is_processing = False
-            return
         self._pdf_bytes = pdf_bytes
-        self._preview.load_bytes(pdf_bytes)
-        self._status_lbl.setText("Preview updated")
-        # Chain to save (only on successful regen)
-        self._save()
+        self._preview.load_bytes(pdf_bytes, perf_token=token)
+        # Only states that rendered successfully are saved (last good state).
+        self._unsaved_state = state
+        self._save_timer.start()
+        self._status_lbl.setText("Updating..." if self._dirty else "Preview updated")
+        self._render_next_if_dirty()
 
     def _on_regen_error(self, msg: str, task):
-        """PDF failed - don't save, show error, check for pending operations."""
+        """PDF failed - keep the last good preview and state, show the error."""
         self._active_tasks.discard(task)
-        self._is_processing = False
         self._status_lbl.setText(f"Error: {msg}")
-        # Save is NOT triggered - preserves last good state
-        # Check if another regen was requested during processing
-        if self._pending_regen:
-            self._pending_regen = False
-            self._on_change()
+        self._render_next_if_dirty()
 
-    def _save(self):
-        """Save to DB. Called only after successful PDF regeneration."""
+    def _flush_pending_save(self) -> None:
+        """Save the last successfully rendered state, if not saved yet."""
+        self._save_timer.stop()
+        if self._unsaved_state is not None:
+            state, self._unsaved_state = self._unsaved_state, None
+            self._save(state)
+
+    def _on_back(self) -> None:
+        self._flush_pending_save()
+        self.back_requested.emit()
+
+    def hideEvent(self, event):
+        # Covers leaving the wizard page and closing the window.
+        self._flush_pending_save()
+        super().hideEvent(event)
+
+    def _save(self, state: dict | None = None):
+        """Save to DB: ``state`` (a rendered snapshot), or the current editor state."""
+        if state is None:  # explicit Save button: supersedes any pending save
+            self._save_timer.stop()
+            self._unsaved_state = None
         try:
-            self._do_save()
+            with trace.span("save", self._regen_token):
+                self._do_save(state)
         except Exception as e:
             self._status_lbl.setText(f"Save failed: {e}")
-        finally:
-            self._is_processing = False
-            # Check if another change was queued during save
-            if self._pending_regen:
-                self._pending_regen = False
-                self._on_change()
 
-    def _do_save(self):
+    def _do_save(self, s: dict | None = None):
         """Perform the actual database save within a transaction."""
-        s = self._get_state()
+        if s is None:
+            s = self._get_state()
         jd = self.job_data
 
         # Group all writes so a mid-save failure rolls back cleanly.
@@ -1987,9 +2024,10 @@ class StepPreview(QWidget):
         self._status_lbl.setText("Saved")
 
     def _download(self):
-        if not self._pdf_bytes:
+        if not self._pdf_bytes or self._render_in_flight or self._dirty:
             QMessageBox.warning(self, "Not ready", "Wait for the preview to finish.")
             return
+        self._flush_pending_save()  # the download path is stored on the application
         settings = self.db.get_settings()
         folder = settings.get("pdf_output_folder") or str(Path.home())
         tmpl = settings.get("pdf_filename_template") or "{company}_{position}_{date}"

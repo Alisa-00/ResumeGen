@@ -14,6 +14,8 @@ from PySide6.QtPdf import QPdfDocument
 from PySide6.QtPdfWidgets import QPdfView
 from PySide6.QtWidgets import QWidget, QVBoxLayout, QLabel
 
+from perf import trace
+
 # Preview temp files hold rendered resume data. They are removed in closeEvent,
 # but a hard exit (crash / kill) can skip that; this registry + atexit hook is a
 # backstop so they don't accumulate in the system temp dir across runs.
@@ -55,13 +57,26 @@ class PdfPreviewWidget(QWidget):
 
         self._view.hide()
         self._tmp: Path | None = None
+        self._paint_watcher = None
+        if trace.enabled():
+            from perf.qt_probe import FirstPaintWatcher
+
+            self._paint_watcher = FirstPaintWatcher(self._view.viewport(), self)
 
     # ------------------------------------------------------------------
     # public API
     # ------------------------------------------------------------------
 
-    def load_bytes(self, pdf_bytes: bytes) -> None:
+    def load_bytes(self, pdf_bytes: bytes, perf_token: int | None = None) -> None:
         """Write bytes to a temp file and display it."""
+        with trace.span("load_bytes", perf_token):
+            self._load_bytes(pdf_bytes)
+        trace.mark("doc_ready", perf_token)
+        if self._paint_watcher is not None:
+            self._paint_watcher.arm(perf_token)
+            self._view.viewport().update()
+
+    def _load_bytes(self, pdf_bytes: bytes) -> None:
         if self._tmp is None:
             # NamedTemporaryFile picks an unpredictable name with 0600 perms.
             tmp = tempfile.NamedTemporaryFile(suffix=".pdf", delete=False)

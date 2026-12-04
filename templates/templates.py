@@ -1,22 +1,19 @@
 """
 templates/templates.py
-Loads and renders Jinja2 HTML resume templates.
+Builds the template context for a resume and formats dates for it.
+The PDF itself is laid out by templates/typst/default.typ (see pdf/typst_engine.py).
 """
 
 from __future__ import annotations
-from pathlib import Path
+
 from datetime import datetime
 
-from jinja2 import Environment, FileSystemLoader, select_autoescape
-
-TEMPLATES_DIR = Path(__file__).parent / "html"
-TEMPLATES_DIR.mkdir(exist_ok=True)
+# ── date formatting ──────────────────────────────────────────────────
 
 
-# ── date filter ─────────────────────────────────────────────────────
-
-
-def _format_date(value: str | None, fmt: str = "YYYY") -> str:
+def format_date(value: str | None, fmt: str = "YYYY") -> str:
+    """Format an ISO-ish date ('YYYY-MM-DD', 'YYYY-MM' or 'YYYY') with a
+    YYYY / MMM / MM pattern from app_settings.date_format."""
     if not value or not value.strip("_- "):
         return ""
     value = value.strip("_").rstrip("-")
@@ -29,25 +26,7 @@ def _format_date(value: str | None, fmt: str = "YYYY") -> str:
     return value
 
 
-def _configure_env(env: Environment) -> None:
-    env.filters["format_date"] = _format_date
-
-
-# ── filesystem env ───────────────────────────────────────────────────
-
-_fs_env = Environment(
-    loader=FileSystemLoader(str(TEMPLATES_DIR)),
-    autoescape=select_autoescape(["html"]),
-)
-_configure_env(_fs_env)
-
-
 # ── public API ───────────────────────────────────────────────────────
-
-
-def render_from_file(template_name: str, context: dict) -> str:
-    tmpl = _fs_env.get_template(template_name)
-    return tmpl.render(**context)
 
 
 def build_context(

@@ -13,5 +13,4 @@ This application lets you maintain a single source of truth for all your work hi
 ### Libraries
 - PySide6 — UI
 - SQLite — local database to keep all your personal data private in your own machine
-- Jinja2 — customizable HTML templates
-- WeasyPrint — HTML to PDF rendering
+- Typst (typst-py) — resume template and PDF rendering, fast enough to refresh the preview on every keystroke

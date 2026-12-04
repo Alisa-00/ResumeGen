@@ -8,8 +8,7 @@ ResumeGen is a PySide6 desktop application that lets users maintain a master dat
 
 - **UI Framework**: PySide6 (Qt for Python)
 - **Database**: SQLite (local, private storage)
-- **Templating**: Jinja2 for HTML resume templates
-- **PDF Generation**: WeasyPrint
+- **Templating / PDF Generation**: Typst via `typst-py` (`templates/typst/default.typ`)
 
 ---
 
@@ -25,7 +24,12 @@ python main.py
 
 ## Build/Lint/Test Commands
 
-tests/test_sync.py
+```bash
+uv run python tests/test_sync.py              # sync (no PySide6 needed)
+uv run python tests/test_clone.py             # application cloning
+uv run python tests/test_pdf_correctness.py   # PDF output, incl. margins
+uv run python tests/test_preview_scheduling.py  # preview render/save scheduling
+```
 
 ### Adding Tests (Recommended)
 
@@ -218,11 +222,11 @@ resumegen/
 ├── resume/
 │   └── generator.py    # Resume PDF generation
 ├── pdf/
-│   ├── convert.py      # HTML to PDF conversion
+│   ├── typst_engine.py # context → PDF bytes via Typst
 │   └── display.py      # PDF preview
 ├── templates/
-│   ├── templates.py    # Jinja2 template loading
-│   └── html/           # HTML templates
+│   ├── templates.py    # build_context(), format_date()
+│   └── typst/          # Typst resume template (default.typ)
 └── requirements.txt
 ```
 
@@ -251,7 +255,12 @@ resumegen/
 
 ### Modifying the Resume Template
 
-Edit HTML files in `templates/html/` directory. Use Jinja2 syntax for dynamic content. Context variables are defined in `templates/templates.py:build_context()`.
+Edit `templates/typst/default.typ`. All data arrives as one JSON string in
+`sys.inputs.data`, built by `pdf/typst_engine.py:context_to_typst_data()` from
+`templates/templates.py:build_context()`. Insert values as data (`#x`, `[#x]`), never
+by building markup strings, so user text can't inject Typst markup. Page margins
+come from the `resume_template` settings and apply to every page; 0 mm is
+supported. Run `tests/test_pdf_correctness.py` after changes.
 
 ---
 
@@ -286,6 +295,19 @@ Optional, off by default, never required for local use. See `sync/` and
   DB file and **must run on the UI thread** (`AppWindow._apply_pull`).
 - Triggers: pull on startup, push on app close, manual "Sync now" (Settings → Sync).
 - Tests: `python3 tests/test_sync.py` (no pytest/PySide6 needed).
+
+### Preview performance
+
+- `perf/trace.py`: opt-in span tracing (`RESUMEGEN_PERF=1`); no-op otherwise.
+- `StepPreview` renders on the next event-loop turn after a change (no
+  debounce); while a render is in flight, changes only mark the state dirty and
+  one follow-up render runs with the newest state. Saves are deferred
+  (`SAVE_IDLE_MS`) and flushed on Download/Back/hide. Don't move DB commits back
+  onto every keystroke: a commit on a real disk can spike past 40 ms.
+- Typst compile releases the GIL; keep heavy pure-Python work out of the render
+  worker, it stalls the UI thread.
+- Bench: `tools/bench_preview.py`; correctness: `tests/test_pdf_correctness.py`.
+  Results and the deferred work list: `docs/perf/preview-baseline.md`.
 
 ## Notes for Agents
 

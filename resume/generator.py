@@ -4,6 +4,7 @@ Two public entry points:
   generate_resume_pdf            — profile-only, toolbar Generate button
   generate_resume_pdf_for_app    — application-specific, all overrides
 Both are synchronous and safe to run on a QThreadPool worker thread.
+PDFs are rendered by Typst (pdf/typst_engine.py, templates/typst/default.typ).
 """
 
 from __future__ import annotations
@@ -11,10 +12,9 @@ import json
 from pathlib import Path
 
 from db.database import Database
-from templates.templates import build_context, render_from_file
-from pdf.convert import html_to_pdf_bytes_sync
-
-TEMPLATES_DIR = Path(__file__).parent.parent / "templates" / "html"
+from pdf.typst_engine import context_to_typst_data, render_pdf
+from perf import trace
+from templates.templates import build_context
 
 
 # ── scoring ──────────────────────────────────────────────────────────
@@ -89,7 +89,8 @@ def _assemble(
     websites_override: list[dict] | None = None,
     summary_text_override: str | None = None,
 ) -> dict:
-    data = db.get_resume_data(profile_id)
+    with trace.span("get_resume_data"):
+        data = db.get_resume_data(profile_id)
     base_kws = data["profile_keywords"]
 
     if explicit_keyword_ids is not None:
@@ -246,9 +247,10 @@ def _assemble(
 
 
 def _render(context: dict) -> bytes:
-    html = render_from_file("default.html", context)
-    base_url = TEMPLATES_DIR.as_uri() + "/"
-    return html_to_pdf_bytes_sync(html, base_url=base_url)
+    with trace.span("template_render"):
+        data = context_to_typst_data(context)
+    with trace.span("engine"):
+        return render_pdf(data)
 
 
 # ── public API ────────────────────────────────────────────────────────
@@ -286,10 +288,13 @@ def generate_resume_pdf_for_app(
 ) -> bytes:
     """Application-specific generation with all per-application overrides."""
     db = Database(db_path)
-    db.connect()
+    with trace.span("db_connect"):
+        db.connect()
     try:
-        return _render(
-            _assemble(
+        # "assemble" includes the nested get_resume_data span; the bench
+        # subtracts it to get pure assembly time.
+        with trace.span("assemble"):
+            context = _assemble(
                 db,
                 profile_id,
                 explicit_keyword_ids=explicit_keyword_ids,
@@ -309,6 +314,6 @@ def generate_resume_pdf_for_app(
                 websites_override=websites_override,
                 summary_text_override=summary_text_override,
             )
-        )
+        return _render(context)
     finally:
         db.close()
