@@ -200,7 +200,7 @@ hit.
 |------|--------------------|
 | **S1** — fd leak fix | Deterministic; verified by counting open fds across 200 `make_snapshot` calls (delta 0). No real-world variance. |
 | **S3** — `snapshot_id` validation | Pure input-validation logic; verified against injection strings, wrong lengths/case, empty, and a newline-bypass attempt, plus a valid uuid4 passing the guard. Real legitimate pulls are additionally exercised by **B1**. |
-| **H1** — atomic rollback edge | The failure path (mid-save error → full rollback, connection still usable, tx depth reset) is verified by automated tests, including a realistic `upsert_application` + bad-FK bullet override. The **happy path** was checked manually in **A1** (passed). |
+| **H1** — atomic rollback edge | The failure path (mid-save error → full rollback, connection still usable, tx depth reset) is verified by automated tests, including a realistic `upsert_application` + bad-FK bullet override (pre-1.0 save path; 1.0 saves one `resume_doc`, see §8). The **happy path** was checked manually in **A1** (passed). |
 | **M1** — corrupt-download / rollback edges | Verified by automated tests: garbage bytes refused with the live DB untouched, and a simulated mid-swap `reopen()` failure restoring the backup. The **happy path** is checked manually in **B1**. |
 
 ---
@@ -275,3 +275,58 @@ keypress→paint p95 26 ms, max loop lag 14 ms), save flushed on Back, Download,
 and W1 above. Note: each `wtype` call uploads a fresh keymap and its first
 keystroke can be dropped; start with `wtype -s 500 ...`. This is a `wtype` quirk,
 not an app issue (a real keyboard is unaffected).
+
+## 8. Resume document (1.0)
+
+Each application now owns one JSON resume document (`job_application.resume_doc`);
+the override columns are gone. See `docs/plans/resume-doc-model.md` and AGENTS.md
+("The Resume Document").
+
+```bash
+uv run python tests/test_resume_doc_parity.py   # new + migrated docs == pre-1.0 goldens
+uv run python tests/test_resume_doc.py          # loader, reset, promote, refresh, migration
+uv run python tests/test_clone.py               # clone copies the doc verbatim
+QT_QPA_PLATFORM=offscreen uv run python tests/test_entry_points.py  # new / open / clone
+```
+
+### Coverage of the plan's §0.2 checklist
+
+| Item | Covered by |
+|---|---|
+| Latest-wins preview, statuses | `test_preview_scheduling.py` |
+| Deferred save of the last rendered state; flush on hide; explicit Save | `test_preview_scheduling.py` (deferred, hide); manual (Save button, Back, Download) |
+| Download PDF (refused while rendering, folder/filename settings, `resume_pdf_path`) | manual |
+| Section reorder / enable; disabled sections keep content | `test_entry_points.py::test_sections_enable_and_reorder` |
+| Per-section editing parity (contact, summary, experience, education, projects, languages, keywords) | manual walk-through below; render parity by `test_resume_doc_parity.py` |
+| ↺ Reset / ⤴ Save to library, per kind | `test_resume_doc.py` (every item type), `test_entry_points.py` (bullet via the widget) |
+| Promote: conflict and deleted-row prompts, all-or-nothing, other apps untouched | `test_resume_doc.py` |
+| Refresh from library (new rows → pickers only, silent updates, conflicts keep/use library) | `test_resume_doc.py::test_refresh`, `test_entry_points.py::test_refresh_from_library` |
+| Entry points A / B / C (incl. migrated app with NULL profile; open reads no library data) | `test_entry_points.py` |
+| Applications view: kanban, drag-and-drop, details panel, edit dialog, referrals, delete | manual (edit dialog now `update_application_job_fields`) |
+| Profiles: delete nulls `profile_id`, doc still opens | `test_entry_points.py` (NULL-profile legacy app), `test_resume_doc.py::test_build_without_profile_falls_back` |
+| Sync: 1.0 vs 0.x refused both ways; pre-1.0 file migrates on connect | `test_sync.py`, `test_resume_doc.py::test_migration` |
+| PDF output (A4, order, links, fonts, literal text, margins) | `test_pdf_correctness.py` (renders from the doc) |
+| Perf: keypress → painted not worse | `tools/bench_preview.py --typing` (docs/perf/preview-baseline.md §0) |
+
+### Manual pass — on a COPY of a real pre-1.0 database
+
+Setup and isolation (local DB, sync config, server snapshots): see
+[`docs/manual-verification-1.0.md`](docs/manual-verification-1.0.md).
+
+1. Start the app on the copy (`HOME=/tmp/rg-home` trick from §7 keeps your real
+   config untouched). A `<db>.pre-1.0-<timestamp>` backup appears next to it.
+2. Every existing application opens and renders like before.
+3. Create a new resume, open an existing one, clone one.
+4. Drag a card between statuses; edit company / position / URL in the details
+   panel; add, edit and delete a referral; delete an application.
+5. Download PDF writes the file and the details panel shows its path.
+6. Edit a bullet: ↺ and ⤴ appear. ↺ restores it. ⤴ updates the Experience view
+   and a *new* application, but not other existing ones.
+7. Add a bullet in the Experience view, then **↻ Refresh from library** in an
+   open resume: the bullet is in "+ Add bullet point". Change the library text of
+   a bullet you edited in that resume, then Refresh: the dialog lists it.
+8. Settings → Sync shows app version 1.0.
+
+#### Results
+- Tests not yet done
+

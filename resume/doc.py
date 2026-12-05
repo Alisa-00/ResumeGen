@@ -1,0 +1,382 @@
+"""
+resume/doc.py
+The resume document stored in job_application.resume_doc (TEXT JSON).
+
+    {"doc_version": 1,
+     "origin": {captured_at, profile_id, style, contact, summaries, experience,
+                education, languages, projects, keywords, profile_keyword_ids},
+     "main":   {"style": {...}, "sections": [{"kind", "enabled", ...}, ...]}}
+
+``origin`` is a snapshot of the whole library taken when the application is
+created (or refreshed); ``main`` is the tailored resume, in resume order. The
+editor edits ``main`` in memory, renders from it, and saves the whole document.
+The library is read only by build(), refresh() and promote_item().
+
+Qt-free. See docs/plans/resume-doc-model.md.
+"""
+
+from __future__ import annotations
+
+import copy
+import json
+from collections.abc import Callable, Iterator
+from dataclasses import dataclass, field
+from datetime import datetime
+from typing import TYPE_CHECKING
+
+from resume.sections import REGISTRY, ItemType, SectionKind, diff
+from resume.sections._base import ensure_uids, main_value, same
+
+if TYPE_CHECKING:
+    from db.database import Database
+
+DOC_VERSION = 1
+
+STYLE_DEFAULTS: dict = {
+    "font_family": "Arial",
+    "font_size": 11.0,
+    "margin_top": 8.0,
+    "margin_bottom": 8.0,
+    "margin_left": 8.0,
+    "margin_right": 8.0,
+}
+STYLE_FIELDS: tuple[str, ...] = (*STYLE_DEFAULTS, "date_format")
+
+# doc_version -> function upgrading a doc of that version by one step.
+_UPGRADERS: dict[int, Callable[[dict], dict]] = {}
+
+
+# ── build ────────────────────────────────────────────────────────────────
+
+
+def snapshot_style(db: Database, profile_id: int | None) -> dict:
+    """Template of the profile's resume_config, else the default template."""
+    settings = db.get_settings() or {}
+    config = None
+    if profile_id is not None:
+        config = db.fetch_one(
+            "SELECT * FROM resume_config WHERE profile_id=? LIMIT 1", (profile_id,)
+        )
+    template_id = (config or {}).get("template_id") or settings.get("default_template_id")
+    template = None
+    if template_id:
+        template = db.fetch_one("SELECT * FROM resume_template WHERE id=?", (template_id,))
+    style = {k: (template or {}).get(k, v) for k, v in STYLE_DEFAULTS.items()}
+    style["date_format"] = settings.get("date_format") or "YYYY"
+    return style
+
+
+def build_origin(db: Database, profile_id: int | None) -> dict:
+    """Snapshot the library (every section kind + style) for ``profile_id``."""
+    origin: dict = {
+        "captured_at": datetime.now().isoformat(timespec="seconds"),
+        "profile_id": profile_id,
+        "style": snapshot_style(db, profile_id),
+    }
+    for kind in REGISTRY.values():
+        origin.update(kind.snapshot(db, profile_id))
+    return origin
+
+
+def section_layout(db: Database, profile_id: int | None) -> tuple[list[str], dict[str, bool]]:
+    """Default section order + enabled flags: profile settings, else app settings."""
+    source = db.get_profile_settings(profile_id) if profile_id is not None else None
+    if not (source and source.get("section_order")):
+        source = db.get_settings()
+    order = json.loads(source.get("section_order") or "[]")
+    enabled = {k: bool(v) for k, v in json.loads(source.get("sections_enabled") or "{}").items()}
+    return order, enabled
+
+
+def initial_main(
+    origin: dict,
+    extra_kw_ids: list[int] | None = None,
+    order: list[str] | None = None,
+    enabled: dict[str, bool] | None = None,
+) -> dict:
+    """The default ``main`` for a new application.
+
+    Every library item is included; kinds missing from ``order`` are appended
+    (enabled), unknown keys such as "custom" are skipped.
+    """
+    ctx = {"profile_id": origin.get("profile_id"), "extra_kw_ids": list(extra_kw_ids or [])}
+    enabled = enabled or {}
+    kinds = [k for k in dict.fromkeys(order or []) if k in REGISTRY]
+    kinds += [k for k in REGISTRY if k not in kinds]
+    sections = []
+    for key in kinds:
+        section = REGISTRY[key].initial(origin, ctx)
+        section["enabled"] = enabled.get(key, True)
+        sections.append(section)
+    return {"style": copy.deepcopy(origin["style"]), "sections": sections}
+
+
+def build(db: Database, profile_id: int | None, extra_kw_ids: list[int] | None = None) -> dict:
+    """A new application's document, read in one transaction."""
+    with db.transaction():
+        origin = build_origin(db, profile_id)
+        order, enabled = section_layout(db, profile_id)
+    return {"doc_version": DOC_VERSION, "origin": origin,
+            "main": initial_main(origin, extra_kw_ids, order, enabled)}
+
+
+# ── load / dump ──────────────────────────────────────────────────────────
+
+
+def dumps(doc: dict) -> str:
+    return json.dumps(doc, ensure_ascii=False)
+
+
+def load(text: str | None) -> dict:
+    """Parse, upgrade and normalise a stored document.
+
+    Section kinds missing from ``main`` are appended disabled; unknown kinds
+    are kept (they round-trip) and skipped when rendering.
+    """
+    if not text:
+        raise ValueError("[DOC] empty resume document")
+    doc = json.loads(text)
+    version = doc.get("doc_version")
+    if not isinstance(version, int) or version > DOC_VERSION:
+        raise ValueError(f"[DOC] unsupported doc_version {version!r} (this app: {DOC_VERSION})")
+    while version < DOC_VERSION:
+        upgrade = _UPGRADERS.get(version)
+        if upgrade is None:
+            raise ValueError(f"[DOC] no upgrader from doc_version {version}")
+        doc = upgrade(doc)
+        version = doc["doc_version"]
+    _normalize(doc)
+    return doc
+
+
+def _normalize(doc: dict) -> None:
+    origin = doc.setdefault("origin", {})
+    origin.setdefault("style", dict(STYLE_DEFAULTS, date_format="YYYY"))
+    main = doc.setdefault("main", {})
+    main.setdefault("style", copy.deepcopy(origin["style"]))
+    sections = main.setdefault("sections", [])
+    present = {s.get("kind") for s in sections}
+    ctx = {"profile_id": origin.get("profile_id"), "extra_kw_ids": []}
+    for key, kind in REGISTRY.items():
+        if key not in present:
+            section = kind.initial(origin, ctx)
+            section["enabled"] = False
+            sections.append(section)
+    for section in sections:
+        kind = REGISTRY.get(section.get("kind"))
+        if kind is not None and kind.item_uids:
+            ensure_uids(section.get("items") or [], "bullets")
+            ensure_uids((section.get("data") or {}).get("websites") or [])
+
+
+def find_section(main: dict, kind: str) -> dict | None:
+    return next((s for s in main.get("sections", []) if s.get("kind") == kind), None)
+
+
+def keyword_ids(doc: dict) -> list[int]:
+    section = find_section(doc["main"], "keywords") or {}
+    return [k["origin_id"] for k in section.get("items") or []]
+
+
+def set_keywords(doc: dict, ids: list[int], all_keywords: list[dict]) -> None:
+    """Replace the keywords section with ``ids`` (names from the doc, else the library)."""
+    pool = doc["origin"].setdefault("keywords", [])
+    known = {k["origin_id"] for k in pool}
+    for kw in all_keywords:
+        if kw["id"] in ids and kw["id"] not in known:
+            pool.append({"origin_id": kw["id"], "name": kw["name"]})
+    by_id = {k["origin_id"]: k for k in pool}
+    section = find_section(doc["main"], "keywords")
+    if section is not None:
+        section["items"] = [{"origin_id": i, "name": by_id[i]["name"]} for i in ids if i in by_id]
+
+
+# ── items ────────────────────────────────────────────────────────────────
+
+
+def iter_items(main: dict) -> Iterator[tuple[SectionKind, ItemType, dict, dict | None]]:
+    """Every node of every known section: (kind, item type, node, parent)."""
+    for section in main.get("sections", []):
+        kind = REGISTRY.get(section.get("kind"))
+        if kind is None:
+            continue
+        for item_type, node, parent in kind.items(section):
+            yield kind, item_type, node, parent
+
+
+def promote_check(
+    db: Database, item_type: ItemType, node: dict, parent: dict | None, origin: dict
+) -> str:
+    """Before "Save to library": "ok", "conflict" (library row changed since the
+    snapshot) or "deleted" (library row gone)."""
+    live = item_type.library_fields(db, node, parent)
+    if live is None:
+        return "deleted"
+    base = item_type.origin_fields(origin, node, parent)
+    if base is None or any(not same(live.get(f), base.get(f)) for f in item_type.fields):
+        return "conflict"
+    return "ok"
+
+
+def promote_item(
+    db: Database,
+    app_id: int,
+    doc: dict,
+    item_type: ItemType,
+    node: dict,
+    parent: dict | None = None,
+    recreate: bool = False,
+) -> None:
+    """Write one node back to its library row, all-or-nothing.
+
+    In one transaction: the library row is updated (or re-inserted when
+    ``recreate``), this application's origin takes the node's fields, and the
+    whole document is saved. Other applications' documents are not touched.
+    On failure the in-memory document is restored too.
+    """
+    if not item_type.can_promote or item_type.id_field is None:
+        raise ValueError(f"[DOC] {item_type.name} cannot be saved to the library")
+    saved_origin = copy.deepcopy(doc["origin"])
+    saved_id = item_type.origin_id(node)
+    try:
+        with db.transaction():
+            new_id = item_type.write_library(db, node, parent, not recreate)
+            node[item_type.id_field] = new_id
+            item_type.set_origin(doc["origin"], node, parent, item_type.own_fields(node))
+            db.save_resume_doc(app_id, dumps(doc))
+    except BaseException:
+        doc["origin"].clear()
+        doc["origin"].update(saved_origin)
+        node[item_type.id_field] = saved_id
+        raise
+
+
+# ── refresh from library ─────────────────────────────────────────────────
+
+
+@dataclass
+class Conflict:
+    """An item changed in the library AND edited in this resume."""
+
+    item_type: ItemType
+    node: dict
+    parent: dict | None
+    library: dict  # the new library fields
+    mine: dict  # the resume's fields
+
+    @property
+    def label(self) -> str:
+        return self.item_type.label(self.node)
+
+    def changed_fields(self) -> list[str]:
+        return [f for f in self.item_type.fields
+                if not same(self.library.get(f), self.mine.get(f))]
+
+
+@dataclass
+class RefreshPlan:
+    origin: dict  # the new origin (old rows kept, library changes applied)
+    silent: list[tuple[ItemType, dict, dict]] = field(default_factory=list)  # (type, node, fields)
+    conflicts: list[Conflict] = field(default_factory=list)
+    added: int = 0  # library rows new to this document
+
+
+def _merge_rows(old: list[dict] | None, fresh: list[dict] | None,
+                nested: str | None = None) -> tuple[list[dict], int]:
+    """Fresh rows in library order, then rows deleted from the library. Returns
+    (rows, count of rows new to ``old``)."""
+    old_by_id = {r.get("origin_id"): r for r in old or []}
+    merged, added = [], 0
+    for row in fresh or []:
+        row = copy.deepcopy(row)
+        prev = old_by_id.get(row.get("origin_id"))
+        if prev is None:
+            added += 1
+        elif nested:
+            row[nested], n = _merge_rows(prev.get(nested), row.get(nested))
+            added += n
+        merged.append(row)
+    fresh_ids = {r.get("origin_id") for r in fresh or []}
+    merged += [copy.deepcopy(r) for r in old or [] if r.get("origin_id") not in fresh_ids]
+    return merged, added
+
+
+def _merge_origin(old: dict, fresh: dict) -> tuple[dict, int]:
+    origin = copy.deepcopy(old)
+    origin.update(captured_at=fresh["captured_at"], style=fresh["style"],
+                  profile_keyword_ids=fresh.get("profile_keyword_ids", []))
+    added = 0
+    for key, nested in (("summaries", None), ("experience", "bullets"), ("education", None),
+                        ("languages", None), ("projects", None), ("keywords", None)):
+        origin[key], n = _merge_rows(old.get(key), fresh.get(key), nested)
+        added += n
+    old_contact, new_contact = old.get("contact"), fresh.get("contact")
+    if new_contact is not None:
+        contact = copy.deepcopy(new_contact)
+        if old_contact and old_contact.get("origin_id") == new_contact.get("origin_id"):
+            contact["websites"], n = _merge_rows(old_contact.get("websites"),
+                                                 new_contact.get("websites"))
+            added += n
+        origin["contact"] = contact
+    return origin, added
+
+
+STYLE_ITEM = ItemType(
+    name="style",
+    fields=STYLE_FIELDS,
+    label=lambda node: "Style (template and date format)",
+    origin_fields=lambda origin, node, parent: {f: origin["style"].get(f) for f in STYLE_FIELDS},
+    set_origin=lambda origin, node, parent, fields: origin["style"].update(fields),
+    library_fields=lambda db, node, parent: None,
+    id_field=None,
+)
+
+
+def refresh(db: Database, doc: dict) -> RefreshPlan:
+    """Compare the document with the library now. Nothing is changed yet.
+
+    New library rows go to origin only (the "+ Add" pickers). A changed row
+    updates origin; the resume's copy follows silently unless it was edited in
+    this resume, in which case it is a Conflict for the user to resolve.
+    """
+    old = doc["origin"]
+    with db.transaction():
+        fresh = build_origin(db, old.get("profile_id"))
+    new_origin, added = _merge_origin(old, fresh)
+    plan = RefreshPlan(origin=new_origin, added=added)
+    refs = [(STYLE_ITEM, doc["main"]["style"], None)]
+    refs += [(t, node, parent) for _, t, node, parent in iter_items(doc["main"])]
+    for item_type, node, parent in refs:
+        _plan_item(plan, old, item_type, node, parent)
+    return plan
+
+
+def _plan_item(plan: RefreshPlan, old: dict, item_type: ItemType, node: dict,
+               parent: dict | None) -> None:
+    if not item_type.has_origin(node):
+        return
+    before = item_type.origin_fields(old, node, parent)
+    after = item_type.origin_fields(plan.origin, node, parent)
+    if before is None or after is None:
+        return
+    if all(same(before.get(f), after.get(f)) for f in item_type.fields):
+        return  # unchanged in the library
+    mine = item_type.own_fields(node)
+    if not diff(item_type, node, old, parent):
+        plan.silent.append((item_type, node, after))
+    else:
+        plan.conflicts.append(Conflict(item_type, node, parent, after, mine))
+
+
+def apply_refresh(doc: dict, plan: RefreshPlan, keep_mine: set[int] | None = None) -> None:
+    """Apply a RefreshPlan. ``keep_mine`` holds indexes into plan.conflicts the
+    user chose "Keep mine" for; every other conflict takes the library version.
+    Origin takes the library version either way, so Reset restores to it."""
+    keep_mine = keep_mine or set()
+    doc["origin"] = plan.origin
+    for item_type, node, fields in plan.silent:
+        node.update({f: main_value(fields.get(f)) for f in item_type.fields})
+    for index, conflict in enumerate(plan.conflicts):
+        if index not in keep_mine:
+            fields = conflict.library
+            conflict.node.update({f: main_value(fields.get(f)) for f in conflict.item_type.fields})

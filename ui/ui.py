@@ -306,6 +306,7 @@ class AppWindow(QMainWindow):
             clone_from=clone_from,
         )
         wizard.closed.connect(self._close_wizard)
+        wizard.library_changed.connect(self.reload_views)
         self._wizard_widget = wizard
         self._main_stack.addWidget(wizard)
         self._main_stack.setCurrentIndex(1)

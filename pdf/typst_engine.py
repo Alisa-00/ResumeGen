@@ -2,8 +2,11 @@
 pdf/typst_engine.py
 Typst PDF engine — the app's only PDF renderer.
 
-  context_to_typst_data — build_context() output → JSON-safe view model
-  render_pdf            — view model → PDF bytes via templates/typst/default.typ
+  style_view  — a resume document's style → the view model's style (font stack)
+  render_pdf  — view model → PDF bytes via templates/typst/default.typ
+
+The rest of the view model comes from the section registry
+(resume/render.py:view_model, resume/sections/*.to_view).
 
 Data is handed to Typst as one JSON string through sys.inputs, so user text is
 never parsed as Typst markup (no escaping layer to get wrong).
@@ -24,8 +27,6 @@ from functools import cache
 from pathlib import Path
 
 import typst
-
-from templates.templates import format_date
 
 TYPST_TEMPLATE = Path(__file__).parent.parent / "templates" / "typst" / "default.typ"
 
@@ -79,73 +80,14 @@ def _s(value) -> str:
     return "" if value is None else str(value)
 
 
-def _dates(item: dict, fmt: str) -> dict:
+def style_view(style: dict) -> dict:
+    """A document's style (template settings) -> the view model's ``style``."""
+    font = _s(style.get("font_family")) or "Arial"
     return {
-        "start": format_date(item.get("start_date"), fmt),
-        "end": format_date(item.get("end_date"), fmt),
-        "ongoing": bool(item.get("is_ongoing")),
-    }
-
-
-def context_to_typst_data(ctx: dict) -> dict:
-    """Reduce a build_context() dict to exactly what default.typ reads."""
-    fmt = ctx.get("date_format") or "YYYY"
-    contact = ctx.get("contact") or {}
-    font = _s(ctx.get("font_family")) or "Arial"
-    return {
-        "style": {
-            "fonts": _font_stack(font),
-            "font_size": float(ctx.get("font_size") or 11.0),
-            **{k: float(ctx.get(k) or 0.0) for k in
-               ("margin_top", "margin_bottom", "margin_left", "margin_right")},
-        },
-        "section_order": list(ctx.get("section_order") or []),
-        "sections_enabled": {k: bool(v) for k, v in
-                             (ctx.get("sections_enabled") or {}).items()},
-        "contact": {
-            "name": _s(contact.get("name")),
-            "email": _s(contact.get("email")),
-            "phone": _s(contact.get("phone")),
-            "location": _s(contact.get("location")),
-            "websites": [{"label": _s(w.get("label")), "url": _s(w.get("url"))}
-                         for w in contact.get("websites") or []],
-        },
-        "summary": _s((ctx.get("summary") or {}).get("text")),
-        "experiences": [
-            {
-                "position": _s(j.get("position_name")),
-                "org": _s(j.get("organization_name")),
-                "org_url": _s(j.get("organization_website")),
-                "org_desc": _s(j.get("organization_description")),
-                "location": _s(j.get("location")),
-                "bullets": [_s(b.get("text")) for b in j.get("bullet_points") or []],
-                **_dates(j, fmt),
-            }
-            for j in ctx.get("experiences") or []
-        ],
-        "education": [
-            {
-                "degree": _s(e.get("degree")),
-                "field": _s(e.get("field")),
-                "school": _s(e.get("school")),
-                "school_url": _s(e.get("school_url")),
-            }
-            for e in ctx.get("education") or []
-        ],
-        "languages": [
-            {"name": _s(l.get("name")), "level": _s(l.get("proficiency_level"))}
-            for l in ctx.get("languages") or []
-        ],
-        "projects": [
-            {
-                "name": _s(p.get("name")),
-                "link": _s(p.get("link")),
-                "text": _s(p.get("text")),
-                **_dates(p, fmt),
-            }
-            for p in ctx.get("projects") or []
-        ],
-        "keywords": [_s(k.get("name")) for k in ctx.get("keywords") or []],
+        "fonts": _font_stack(font),
+        "font_size": float(style.get("font_size") or 11.0),
+        **{k: float(style.get(k) or 0.0) for k in
+           ("margin_top", "margin_bottom", "margin_left", "margin_right")},
     }
 
 

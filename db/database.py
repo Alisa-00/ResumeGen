@@ -1,10 +1,18 @@
 """
 db/database.py
 Synchronous SQLite interface via stdlib sqlite3.
+
+A tailored resume is one JSON document per application
+(job_application.resume_doc, see resume/doc.py); resume content never gets its
+own columns. The pre-1.0 override columns are converted by
+db/migrations/m1_resume_doc.py on connect().
 """
+
+from __future__ import annotations
 
 import sqlite3
 from contextlib import contextmanager
+from datetime import date
 from pathlib import Path
 
 from version import APP_VERSION, decode_version, encode_version
@@ -153,14 +161,6 @@ INSERT OR IGNORE INTO job_application_status (status) VALUES
     ('to-apply'), ('applied'), ('phone-screen'), ('interview'),
     ('offer'), ('accepted'), ('ghosted'), ('rejected'), ('withdrawn');
 
-CREATE TABLE IF NOT EXISTS application_bullet_override (
-    id             INTEGER PRIMARY KEY AUTOINCREMENT,
-    application_id INTEGER NOT NULL REFERENCES job_application(id) ON DELETE CASCADE,
-    bullet_point_id INTEGER NOT NULL REFERENCES bullet_point(id)   ON DELETE CASCADE,
-    text           TEXT NOT NULL,
-    UNIQUE(application_id, bullet_point_id)
-);
-
 CREATE TABLE IF NOT EXISTS job_application (
     id                   INTEGER PRIMARY KEY AUTOINCREMENT,
     profile_id           INTEGER REFERENCES profile(id),
@@ -170,22 +170,10 @@ CREATE TABLE IF NOT EXISTS job_application (
     date_created         TEXT    NOT NULL,
     date_applied         TEXT,
     date_last_updated    TEXT,
-    extra_keywords       TEXT    NOT NULL DEFAULT '[]',
-    section_order        TEXT,
-    sections_enabled     TEXT,
     resume_pdf_path      TEXT,
-    keyword_list         TEXT,
-    selected_summary_id  INTEGER,
-    summary_text_override TEXT,
-    contact_override     TEXT,
-    websites_override    TEXT,
-    experience_overrides TEXT,
-    included_experiences TEXT,
-    included_education   TEXT,
-    included_projects    TEXT,
-    included_languages TEXT,
     job_posting_url      TEXT,
-    job_posting_description TEXT
+    job_posting_description TEXT,
+    resume_doc           TEXT    -- JSON resume document, see resume/doc.py
 );
 
 CREATE TABLE IF NOT EXISTS application_referral (
@@ -221,6 +209,7 @@ class Database:
         self._conn.executescript(SCHEMA_SQL)
         self._conn.commit()
         self._migrate()
+        self._migrate_resume_doc()
         self._stamp_version()
 
     def reopen(self) -> None:
@@ -245,6 +234,14 @@ class Database:
         if current < target:
             self._conn.execute(f"PRAGMA user_version = {target}")
             self._conn.commit()
+
+    def _migrate_resume_doc(self) -> None:
+        """Pre-1.0 file: convert override columns to resume documents (once)."""
+        from db.migrations import m1_resume_doc
+
+        current = self._conn.execute("PRAGMA user_version").fetchone()[0]
+        if current < encode_version(m1_resume_doc.TARGET_VERSION):
+            m1_resume_doc.migrate(self)
 
     def data_version(self) -> tuple[int, int]:
         """The (major, minor) schema version stamped in the DB file."""
@@ -286,28 +283,17 @@ class Database:
         migrations = [
             ("work_experience", "organization_description", "TEXT"),
             ("work_experience", "organization_website", "TEXT"),
-            ("job_application", "summary_text_override", "TEXT"),
-            ("job_application", "contact_override", "TEXT"),
-            ("job_application", "websites_override", "TEXT"),
-            ("job_application", "experience_overrides", "TEXT"),
-            ("job_application", "selected_summary_id", "INTEGER"),
-            ("job_application", "included_experiences", "TEXT"),
-            ("job_application", "included_education", "TEXT"),
-            ("job_application", "included_projects", "TEXT"),
             ("app_settings", "pdf_output_folder", "TEXT"),
             (
                 "app_settings",
                 "pdf_filename_template",
                 "TEXT NOT NULL DEFAULT '{company}_{position}_{date}'",
             ),
-            ("job_application", "included_bullets", "TEXT"),
             ("profile", "summary", "TEXT"),
-            ("job_application", "education_overrides", "TEXT"),
             ("app_settings", "date_format", "TEXT NOT NULL DEFAULT 'YYYY'"),
             ("education", "school_url", "TEXT"),
             ("job_application", "job_posting_url", "TEXT"),
             ("job_application", "job_posting_description", "TEXT"),
-            ("job_application", "included_languages", "TEXT"),
             ("job_application", "date_created", "TEXT"),
             ("job_application", "date_last_updated", "TEXT"),
             ("language", "sort_order", "INTEGER NOT NULL DEFAULT 0"),
@@ -403,6 +389,20 @@ class Database:
             (name, email, phone, location),
         )
 
+    def update_contact(
+        self, contact_id: int, name: str, email: str, phone: str, location: str
+    ) -> None:
+        self.execute(
+            "UPDATE contact SET name=?, email=?, phone=?, location=? WHERE id=?",
+            (name, email, phone, location, contact_id),
+        )
+
+    def update_contact_website(self, website_id: int, label: str, url: str) -> None:
+        self.execute(
+            "UPDATE contact_website SET label=?, url=? WHERE id=?",
+            (label, url, website_id),
+        )
+
     def delete_contact_websites(self, contact_id: int) -> None:
         self.execute("DELETE FROM contact_website WHERE contact_id=?", (contact_id,))
 
@@ -410,68 +410,6 @@ class Database:
         return self.execute(
             "INSERT INTO contact_website (contact_id, label, url) VALUES (?,?,?)",
             (contact_id, label, url),
-        )
-
-    # ------------------------------------------------------------------
-    # full resume data assembly
-    # ------------------------------------------------------------------
-
-    def get_resume_data(self, profile_id: int) -> dict:
-        contact = self.get_contact()
-        websites = self.get_contact_websites(contact["id"]) if contact else []
-
-        # get profile summary directly
-        profile = self.fetch_one("SELECT * FROM profile WHERE id=?", (profile_id,))
-        summary_text = (profile or {}).get("summary") or ""
-
-        experiences = []
-        for job in self.get_work_experiences():
-            bullets = []
-            for bp in self.get_bullet_points(job["id"]):
-                bullets.append(
-                    {
-                        **bp,
-                        "keyword_ids": self.get_bullet_point_keywords(bp["id"]),
-                    }
-                )
-            experiences.append({**job, "bullet_points": bullets})
-
-        education = self.get_education()
-
-        languages = self.get_languages()
-
-        projects = []
-        for p in self.get_projects():
-            projects.append({**p, "keyword_ids": self.get_project_keywords(p["id"])})
-
-        profile_keywords = self.get_profile_keywords(profile_id)
-        settings = self.get_settings()
-        profile_settings = self.get_profile_settings(profile_id)
-
-        template = None
-        config = self.fetch_one(
-            "SELECT * FROM resume_config WHERE profile_id=? LIMIT 1", (profile_id,)
-        )
-        tmpl_id = (config or {}).get("template_id") or (settings or {}).get(
-            "default_template_id"
-        )
-        if tmpl_id:
-            template = self.fetch_one(
-                "SELECT * FROM resume_template WHERE id=?", (tmpl_id,)
-            )
-
-        return dict(
-            contact=contact,
-            websites=websites,
-            summary_text=summary_text,
-            experiences=experiences,
-            education=education,
-            languages=languages,
-            projects=projects,
-            profile_keywords=profile_keywords,
-            settings=settings,
-            profile_settings=profile_settings,
-            template=template,
         )
 
     # ------------------------------------------------------------------
@@ -700,6 +638,10 @@ class Database:
             (work_experience_id, text, sort_order),
         )
 
+    def update_bullet_text(self, bullet_point_id: int, text: str) -> None:
+        """Change only the text (sort order and keyword links untouched)."""
+        self.execute("UPDATE bullet_point SET text=? WHERE id=?", (text, bullet_point_id))
+
     def delete_bullet_point(self, id: int) -> None:
         self.execute("DELETE FROM bullet_point WHERE id=?", (id,))
 
@@ -877,6 +819,9 @@ class Database:
             "INSERT INTO profile (name, summary) VALUES (?,?)", (name, summary)
         )
 
+    def update_profile_summary(self, profile_id: int, summary: str) -> None:
+        self.execute("UPDATE profile SET summary=? WHERE id=?", (summary, profile_id))
+
     def delete_profile(self, id: int) -> None:
         self.execute(
             "UPDATE job_application SET profile_id=NULL WHERE profile_id=?", (id,)
@@ -909,8 +854,12 @@ class Database:
     # ------------------------------------------------------------------
 
     def get_applications(self) -> list[dict]:
+        """Job-tracking rows for the list view (without resume_doc)."""
         return self.fetch_all(
-            """SELECT ja.*, jas.status, p.name AS profile_name
+            """SELECT ja.id, ja.profile_id, ja.status_id, ja.position_name,
+                      ja.company_name, ja.date_created, ja.date_applied,
+                      ja.date_last_updated, ja.resume_pdf_path, ja.job_posting_url,
+                      ja.job_posting_description, jas.status, p.name AS profile_name
                FROM job_application ja
                JOIN job_application_status jas ON jas.id = ja.status_id
                LEFT JOIN profile p ON p.id = ja.profile_id
@@ -918,6 +867,7 @@ class Database:
         )
 
     def get_application(self, id: int) -> dict | None:
+        """One application, including its resume_doc."""
         return self.fetch_one(
             """SELECT ja.*, jas.status, p.name AS profile_name
                FROM job_application ja
@@ -927,123 +877,57 @@ class Database:
             (id,),
         )
 
-    def upsert_application(
+    def create_application(
         self,
         profile_id: int | None,
         status_id: int,
         position_name: str,
         company_name: str,
-        date_applied: str,
-        extra_keywords: str = "[]",
-        section_order: str | None = None,
-        sections_enabled: str | None = None,
-        resume_pdf_path: str | None = None,
-        selected_summary_id: int | None = None,
-        summary_text_override: str | None = None,
-        contact_override: str | None = None,
-        websites_override: str | None = None,
-        experience_overrides: str | None = None,
-        included_experiences: str | None = None,
-        included_education: str | None = None,
-        included_projects: str | None = None,
-        included_bullets: str | None = None,
-        education_overrides: str | None = None,
+        resume_doc: str,
+        date_applied: str | None = None,
         job_posting_url: str | None = None,
         job_posting_description: str | None = None,
-        included_languages: str | None = None,
-        id: int | None = None,
-        date_created: str | None = None,
-        date_last_updated: str | None = None,
+        referrals: list[dict] | None = None,
     ) -> int:
-        from datetime import date as _date
-
-        today = _date.today().strftime("%Y-%m-%d")
-        if date_last_updated is None:
-            date_last_updated = today
-
-        if id:
-            self.execute(
-                """UPDATE job_application SET
-                   profile_id=?, status_id=?, position_name=?, company_name=?,
-                   date_applied=?, date_last_updated=?, extra_keywords=?, section_order=?,
-                   sections_enabled=?, resume_pdf_path=?,
-                   selected_summary_id=?, summary_text_override=?,
-                   contact_override=?, websites_override=?, experience_overrides=?,
-                   included_experiences=?, included_education=?,
-                   included_projects=?, included_bullets=?,
-                   education_overrides=?, job_posting_url=?, job_posting_description=?,
-                   included_languages=?
-                   WHERE id=?""",
-                (
-                    profile_id,
-                    status_id,
-                    position_name,
-                    company_name,
-                    date_applied,
-                    date_last_updated,
-                    extra_keywords,
-                    section_order,
-                    sections_enabled,
-                    resume_pdf_path,
-                    selected_summary_id,
-                    summary_text_override,
-                    contact_override,
-                    websites_override,
-                    experience_overrides,
-                    included_experiences,
-                    included_education,
-                    included_projects,
-                    included_bullets,
-                    education_overrides,
-                    job_posting_url,
-                    job_posting_description,
-                    included_languages,
-                    id,
-                ),
+        """Insert an application with its resume document and referrals, atomically."""
+        today = date.today().isoformat()
+        with self.transaction():
+            app_id = self.execute(
+                """INSERT INTO job_application
+                   (profile_id, status_id, position_name, company_name, date_created,
+                    date_applied, date_last_updated, job_posting_url,
+                    job_posting_description, resume_doc)
+                   VALUES (?,?,?,?,?,?,?,?,?,?)""",
+                (profile_id, status_id, position_name, company_name, today,
+                 date_applied, today, job_posting_url, job_posting_description, resume_doc),
             )
-            return id
-        if date_created is None:
-            date_created = _date.today().strftime("%Y-%m-%d")
-        return self.execute(
-            """INSERT INTO job_application
-               (profile_id, status_id, position_name, company_name,
-                date_created, date_applied, date_last_updated, extra_keywords, section_order, sections_enabled,
-                resume_pdf_path, keyword_list, selected_summary_id, summary_text_override,
-                contact_override, websites_override, experience_overrides,
-                included_experiences, included_education, included_projects, included_languages,
-                job_posting_url, job_posting_description)
-               VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)""",
-            # 23 columns: profile_id, status_id, position_name, company_name,
-            #   date_created, date_applied, date_last_updated, extra_keywords, section_order, sections_enabled,
-            #   resume_pdf_path, keyword_list, selected_summary_id, summary_text_override,
-            #   contact_override, websites_override, experience_overrides,
-            #   included_experiences, included_education, included_projects, included_languages,
-            #   job_posting_url, job_posting_description
-            (
-                profile_id,
-                status_id,
-                position_name,
-                company_name,
-                date_created,
-                date_applied,
-                date_last_updated,
-                extra_keywords,
-                section_order,
-                sections_enabled,
-                resume_pdf_path,
-                None,  # keyword_list - not exposed as parameter
-                selected_summary_id,
-                summary_text_override,
-                contact_override,
-                websites_override,
-                experience_overrides,
-                included_experiences,
-                included_education,
-                included_projects,
-                included_languages,
-                job_posting_url,
-                job_posting_description,
-            ),
+            self._add_referrals(app_id, referrals or [])
+        return app_id
+
+    def save_resume_doc(self, application_id: int, resume_doc: str) -> None:
+        self.execute(
+            "UPDATE job_application SET resume_doc=?, date_last_updated=? WHERE id=?",
+            (resume_doc, date.today().isoformat(), application_id),
+        )
+
+    def update_application_job_fields(
+        self,
+        application_id: int,
+        company_name: str,
+        position_name: str,
+        job_posting_url: str | None,
+    ) -> None:
+        """Edit the job details; the resume document is not touched."""
+        self.execute(
+            """UPDATE job_application SET company_name=?, position_name=?,
+               job_posting_url=?, date_last_updated=? WHERE id=?""",
+            (company_name, position_name, job_posting_url, date.today().isoformat(),
+             application_id),
+        )
+
+    def set_resume_pdf_path(self, application_id: int, path: str) -> None:
+        self.execute(
+            "UPDATE job_application SET resume_pdf_path=? WHERE id=?", (path, application_id)
         )
 
     def clone_application(
@@ -1051,61 +935,32 @@ class Database:
         source_id: int,
         company_name: str,
         position_name: str,
-        profile_id: int,
-        keyword_ids_json: str,
+        profile_id: int | None,
         job_posting_url: str,
         status_id: int,
+        resume_doc: str | None = None,
+        referrals: list[dict] | None = None,
     ) -> int:
-        """Create a new application carrying over the source's tailored resume state.
+        """Create a new application carrying over the source's resume document.
 
-        Job-specific fields (company, position, URL, posting description, PDF path)
-        and referrals are not copied. Bullet overrides are.
+        The document (origin + main) is copied verbatim unless ``resume_doc``
+        is given. Job-specific fields (company, position, URL, posting
+        description, PDF path) and the source's referrals are not copied.
         """
-        from datetime import date as _date
-
         if self.get_application(source_id) is None:
             raise ValueError(f"[CLONE] Source application {source_id} not found")
-
-        today = _date.today().strftime("%Y-%m-%d")
+        today = date.today().isoformat()
         with self.transaction():
             new_id = self.execute(
                 """INSERT INTO job_application
-                   (profile_id, status_id, position_name, company_name,
-                    date_created, date_applied, date_last_updated,
-                    extra_keywords, keyword_list, job_posting_url,
-                    section_order, sections_enabled, selected_summary_id,
-                    summary_text_override, contact_override, websites_override,
-                    experience_overrides, included_experiences, included_education,
-                    included_projects, included_languages, included_bullets,
-                    education_overrides)
-                   SELECT ?, ?, ?, ?, ?, ?, ?, ?, ?, ?,
-                    section_order, sections_enabled, selected_summary_id,
-                    summary_text_override, contact_override, websites_override,
-                    experience_overrides, included_experiences, included_education,
-                    included_projects, included_languages, included_bullets,
-                    education_overrides
+                   (profile_id, status_id, position_name, company_name, date_created,
+                    date_applied, date_last_updated, job_posting_url, resume_doc)
+                   SELECT ?, ?, ?, ?, ?, ?, ?, ?, COALESCE(?, resume_doc)
                    FROM job_application WHERE id=?""",
-                (
-                    profile_id,
-                    status_id,
-                    position_name,
-                    company_name,
-                    today,
-                    today,
-                    today,
-                    keyword_ids_json,
-                    keyword_ids_json,
-                    job_posting_url,
-                    source_id,
-                ),
+                (profile_id, status_id, position_name, company_name, today, today,
+                 today, job_posting_url, resume_doc, source_id),
             )
-            self.execute(
-                """INSERT INTO application_bullet_override
-                   (application_id, bullet_point_id, text)
-                   SELECT ?, bullet_point_id, text
-                   FROM application_bullet_override WHERE application_id=?""",
-                (new_id, source_id),
-            )
+            self._add_referrals(new_id, referrals or [])
         return new_id
 
     def delete_application(self, id: int) -> None:
@@ -1145,16 +1000,25 @@ class Database:
         description: str | None = None,
         date_added: str | None = None,
     ) -> int:
-        from datetime import date as _date
-
         if date_added is None:
-            date_added = _date.today().strftime("%Y-%m-%d")
+            date_added = date.today().isoformat()
         return self.execute(
             """INSERT INTO application_referral
                (application_id, name, email, phone, linkedin_url, description, date_added)
                VALUES (?,?,?,?,?,?,?)""",
             (application_id, name, email, phone, linkedin_url, description, date_added),
         )
+
+    def _add_referrals(self, application_id: int, referrals: list[dict]) -> None:
+        for ref in referrals:
+            self.add_application_referral(
+                application_id=application_id,
+                name=ref["name"],
+                email=ref.get("email"),
+                phone=ref.get("phone"),
+                linkedin_url=ref.get("linkedin_url"),
+                description=ref.get("description"),
+            )
 
     def update_application_referral(
         self,
@@ -1174,31 +1038,3 @@ class Database:
 
     def delete_application_referral(self, referral_id: int) -> None:
         self.execute("DELETE FROM application_referral WHERE id=?", (referral_id,))
-
-    # ------------------------------------------------------------------
-    # bullet overrides
-    # ------------------------------------------------------------------
-
-    def get_bullet_overrides(self, application_id: int) -> dict[int, str]:
-        rows = self.fetch_all(
-            "SELECT bullet_point_id, text FROM application_bullet_override WHERE application_id=?",
-            (application_id,),
-        )
-        return {r["bullet_point_id"]: r["text"] for r in rows}
-
-    def set_bullet_override(
-        self, application_id: int, bullet_point_id: int, text: str
-    ) -> None:
-        self.execute(
-            """INSERT INTO application_bullet_override (application_id, bullet_point_id, text)
-               VALUES (?,?,?)
-               ON CONFLICT(application_id, bullet_point_id)
-               DO UPDATE SET text=excluded.text""",
-            (application_id, bullet_point_id, text),
-        )
-
-    def clear_bullet_overrides(self, application_id: int) -> None:
-        self.execute(
-            "DELETE FROM application_bullet_override WHERE application_id=?",
-            (application_id,),
-        )

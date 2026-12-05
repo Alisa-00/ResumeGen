@@ -1,0 +1,141 @@
+{
+ "contact": {
+  "email": "x@y.z",
+  "location": "",
+  "name": "",
+  "phone": "",
+  "websites": [
+   {
+    "label": "GitHub",
+    "url": "https://github.com/example"
+   },
+   {
+    "label": "Portfolio",
+    "url": "https://example.com"
+   }
+  ]
+ },
+ "education": [
+  {
+   "degree": "MSc",
+   "field": "Computer Science",
+   "school": "University 1",
+   "school_url": "https://uni1.example.edu"
+  }
+ ],
+ "experiences": [
+  {
+   "bullets": [
+    "Savings migrated on-call savings 40% infrastructure 40% ranking experiments.",
+    "Designed billing roadmap redis shipped résumé python 99.95% on-call automated 3× 40% on-call roadmap migrated.",
+    "Incident improved rust résumé rollout roadmap designed 3× résumé api reduced api improved.",
+    "Improved postgres onboarding 99.95% on-call reliability experiments built python kafka throughput database migrated."
+   ],
+   "end": "",
+   "location": "Berlin",
+   "ongoing": true,
+   "org": "Northwind",
+   "org_desc": "Caching postgres throughput database caching rust savings.",
+   "org_url": "https://northwind.example.com",
+   "position": "Senior Software Engineer",
+   "start": "Mar 2024"
+  },
+  {
+   "bullets": [
+    "Coöperation 99.95% reliability scaled kafka mentoring python built customers observability café naïve.",
+    "Reduced scaled kubernetes rollout queries improved throughput terraform uptime customers savings automated latency.",
+    "Postgres uptime distributed coöperation queries pipeline terraform reliability reduced 40% metrics roadmap.",
+    "40% metrics latency 99.95% mentoring caching coöperation distributed caching stakeholders."
+   ],
+   "end": "Jan 2024",
+   "location": "Lisbon",
+   "ongoing": false,
+   "org": "Contoso",
+   "org_desc": "Onboarding automated migrated metrics kafka infrastructure infrastructure scaled.",
+   "org_url": "",
+   "position": "Staff Engineer",
+   "start": "Mar 2022"
+  },
+  {
+   "bullets": [
+    "Database scaled customers kubernetes café database metrics database kafka queries search experiments.",
+    "Search latency service pipeline incident python api reliability distributed.",
+    "Kubernetes caching coöperation search experiments built pipeline redis mentoring queries résumé 3×.",
+    "Customers integration caching uptime platform ranking database coöperation roadmap typescript automated distributed coöperation 40%."
+   ],
+   "end": "Jan 2022",
+   "location": "Toronto",
+   "ongoing": false,
+   "org": "Fabrikam",
+   "org_desc": "Search database dashboards improved postgres led café.",
+   "org_url": "https://fabrikam.example.com",
+   "position": "Backend Engineer",
+   "start": "Mar 2020"
+  }
+ ],
+ "keywords": [
+  "Skill06",
+  "Skill03"
+ ],
+ "languages": [
+  {
+   "level": "Native",
+   "name": "English"
+  },
+  {
+   "level": "C1",
+   "name": "Portuguese"
+  },
+  {
+   "level": "B2",
+   "name": "German"
+  }
+ ],
+ "projects": [
+  {
+   "end": "",
+   "link": "https://github.com/example/project-1",
+   "name": "Project 1",
+   "ongoing": true,
+   "start": "Jan 2021",
+   "text": "Résumé observability uptime built api typescript service uptime stakeholders rust on-call pipeline api api."
+  },
+  {
+   "end": "",
+   "link": "https://github.com/example/project-0",
+   "name": "Project 0",
+   "ongoing": true,
+   "start": "Jan 2020",
+   "text": "120ms caching metrics integration incident ranking billing migrated onboarding throughput café service infrastructure led automated latency."
+  }
+ ],
+ "section_order": [
+  "contact",
+  "summary",
+  "experience",
+  "education",
+  "languages",
+  "projects",
+  "keywords"
+ ],
+ "sections_enabled": {
+  "contact": true,
+  "education": true,
+  "experience": true,
+  "keywords": true,
+  "languages": true,
+  "projects": true,
+  "summary": true
+ },
+ "style": {
+  "font_size": 11.0,
+  "fonts": [
+   "Noto Sans"
+  ],
+  "margin_bottom": 8.0,
+  "margin_left": 8.0,
+  "margin_right": 8.0,
+  "margin_top": 8.0
+ },
+ "summary": "Service dashboards résumé savings mentoring designed cost platform platform customers built café database roadmap latency stakeholders experiments kubernetes stakeholders rust 120ms led latency ranking experiments distributed."
+}

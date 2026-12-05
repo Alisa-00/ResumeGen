@@ -1,6 +1,6 @@
 """
 templates/templates.py
-Builds the template context for a resume and formats dates for it.
+Date formatting for the resume view model (resume/sections/*.to_view).
 The PDF itself is laid out by templates/typst/default.typ (see pdf/typst_engine.py).
 """
 
@@ -24,41 +24,3 @@ def format_date(value: str | None, fmt: str = "YYYY") -> str:
         except ValueError:
             continue
     return value
-
-
-# ── public API ───────────────────────────────────────────────────────
-
-
-def build_context(
-    contact: dict | None,
-    websites: list[dict],
-    summary: dict | None,
-    experiences: list[dict],
-    education: list[dict],
-    languages: list[dict],
-    projects: list[dict],
-    keywords: list[dict],
-    section_order: list[str],
-    sections_enabled: dict[str, bool],
-    template_settings: dict | None,
-    date_format: str = "YYYY",
-) -> dict:
-    contact_full = {**(contact or {}), "websites": websites}
-    return {
-        "contact": contact_full,
-        "summary": summary or {},
-        "experiences": experiences,
-        "education": education,
-        "languages": languages,
-        "projects": projects,
-        "keywords": keywords,
-        "section_order": section_order,
-        "sections_enabled": {k: bool(v) for k, v in sections_enabled.items()},
-        "font_family": (template_settings or {}).get("font_family", "Arial"),
-        "font_size": (template_settings or {}).get("font_size", 11.0),
-        "margin_top": (template_settings or {}).get("margin_top", 8.0),
-        "margin_bottom": (template_settings or {}).get("margin_bottom", 8.0),
-        "margin_left": (template_settings or {}).get("margin_left", 8.0),
-        "margin_right": (template_settings or {}).get("margin_right", 8.0),
-        "date_format": date_format,
-    }

@@ -19,6 +19,8 @@ Reported, not asserted:
 
 from __future__ import annotations
 
+import copy
+import json
 import os
 import re
 import sys
@@ -38,7 +40,8 @@ from PySide6.QtGui import QGuiApplication  # noqa: E402
 from PySide6.QtPdf import QPdfDocument, QPdfLinkModel  # noqa: E402
 
 from db.database import Database  # noqa: E402
-from resume.generator import _assemble, _render  # noqa: E402
+from resume import doc as resume_doc  # noqa: E402
+from resume.render import render_main  # noqa: E402
 from tools.perf_fixtures import SIZES, build_fixture  # noqa: E402
 
 A4_PT = (595.28, 841.89)
@@ -70,32 +73,23 @@ def _fixture(size: str, font: str = "Noto Sans", margins: tuple | None = None):
                 "margin_left=?, margin_right=?",
                 margins,
             )
+            fx.doc = resume_doc.build(db, fx.profile_id)  # style is snapshotted
         finally:
             db.close()
     return fx
 
 
-def _render_fixture(fx, bullet_overrides: dict | None = None) -> bytes:
-    kw = fx.gen_kwargs
-    db = Database(fx.db_path)
-    db.connect()
-    try:
-        ctx = _assemble(
-            db, fx.profile_id,
-            explicit_keyword_ids=kw["explicit_keyword_ids"],
-            section_order_override=kw["section_order"],
-            sections_enabled_override=kw["sections_enabled"],
-            bullet_overrides=bullet_overrides or {},
-            included_bullets_map=kw["included_bullets_map"],
-            included_experience_ids=kw["included_experience_ids"],
-            included_education_ids=kw["included_education_ids"],
-            included_project_ids=kw["included_project_ids"],
-            included_languages=kw["included_languages"],
-            summary_text_override=kw["summary_text_override"],
-        )
-    finally:
-        db.close()
-    return _render(ctx)
+def _render_fixture(fx, first_bullet: str | None = None) -> bytes:
+    """Render the fixture's resume document (optionally editing one bullet).
+
+    Margins come from the document's style, snapshotted from the template
+    when the fixture was built, so _fixture() rebuilds the doc after changing them.
+    """
+    main = copy.deepcopy(fx.doc["main"])
+    if first_bullet is not None:
+        experience = next(s for s in main["sections"] if s["kind"] == "experience")
+        experience["items"][0]["bullets"][0]["text"] = first_bullet
+    return render_main(json.dumps(main))
 
 
 def _load(pdf: bytes) -> QPdfDocument:
@@ -216,8 +210,7 @@ def test_fonts_embedded() -> None:
 
 def test_user_text_is_literal() -> None:
     fx = _fixture("typical")
-    first_bullet = next(iter(fx.gen_kwargs["included_bullets_map"].values()))[0]
-    doc = _load(_render_fixture(fx, {first_bullet: INJECTION}))
+    doc = _load(_render_fixture(fx, INJECTION))
     sz = doc.pagePointSize(0)
     assert abs(sz.width() - A4_PT[0]) < 1, f"injected page width {sz.width()}"
     text = _text(doc)

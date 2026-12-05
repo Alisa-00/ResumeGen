@@ -6,7 +6,7 @@ No real user data: every string comes from a seeded RNG over a fixed word list.
 Built through the public Database API so fixtures track schema changes.
 
     fx = build_fixture(Path(tmpdir) / "typical.db", "typical")
-    pdf = generate_resume_pdf_for_app(fx.db_path, fx.profile_id, **fx.gen_kwargs)
+    pdf = render_main(json.dumps(fx.doc["main"]))      # resume/render.py
 """
 
 from __future__ import annotations
@@ -17,6 +17,7 @@ from dataclasses import dataclass, field
 from pathlib import Path
 
 from db.database import Database
+from resume import doc as resume_doc
 
 SIZES: dict[str, dict[str, int]] = {
     # ~1 page
@@ -50,7 +51,7 @@ _CITIES = ["Berlin", "Lisbon", "Toronto", "Remote", "Austin", "Dublin"]
 class Fixture:
     db_path: Path
     profile_id: int
-    gen_kwargs: dict
+    doc: dict  # a new application's resume document (every item included)
     # Strings that must appear in the PDF text, in document order.
     expected_in_order: list[str] = field(default_factory=list)
     expected_links: list[str] = field(default_factory=list)
@@ -95,7 +96,6 @@ def _populate(db: Database, db_path: Path, spec: dict, rng: random.Random,
     db.set_profile_keywords(profile_id, kw_ids)
     expected.append(summary[:40])
 
-    exp_ids, bullets_map = [], {}
     for j in range(spec["jobs"]):
         org = _ORGS[j % len(_ORGS)]
         website = f"https://{org.lower().replace(' ', '')}.example.com" if j % 2 == 0 else ""
@@ -107,23 +107,18 @@ def _populate(db: Database, db_path: Path, spec: dict, rng: random.Random,
         if website:
             links.append(website)
         expected.append(_TITLES[j % len(_TITLES)])
-        bp_ids = []
         for b in range(spec["bullets"]):
             text = _sentence(rng, 9, 15)
             bp_id = db.upsert_bullet_point(exp_id, text, sort_order=b)
             db.set_bullet_point_keywords(bp_id, rng.sample(kw_ids, 3))
-            bp_ids.append(bp_id)
             expected.append(text[:40])
-        exp_ids.append(exp_id)
-        bullets_map[exp_id] = bp_ids
 
-    edu_ids = []
     for e in range(spec["education"]):
-        edu_ids.append(db.upsert_education(
+        db.upsert_education(
             ["MSc", "BSc", "Certificate"][e % 3], f"University {e + 1}",
             f"https://uni{e + 1}.example.edu", "Porto", "Computer Science", "",
             False, f"{2012 - 4 * e}-09-01", f"{2014 - 4 * e}-06-30",
-        ))
+        )
         expected.append(f"University {e + 1}")
 
     languages = [("English", "Native"), ("Portuguese", "C1"), ("German", "B2")]
@@ -131,15 +126,15 @@ def _populate(db: Database, db_path: Path, spec: dict, rng: random.Random,
         db.upsert_language(name, level, sort_order=i)
     expected.append("English - Native")
 
-    prj_ids = []
+    project_names = []
     for p in range(spec["projects"]):
         link = f"https://github.com/example/project-{p}"
         prj_id = db.upsert_project(f"Project {p}", link, f"{2020 + p}-01-01",
                                    None, True, _sentence(rng, 12, 18))
         db.set_project_keywords(prj_id, rng.sample(kw_ids, 2))
-        prj_ids.append(prj_id)
         links.append(link)
-        expected.append(f"Project {p}")
+        project_names.append(f"Project {p}")
+    expected.extend(reversed(project_names))  # library order: newest start first
     expected.append("Skill00")
 
     tmpl_id = db.upsert_template("Bench", font_family, 11.0, 8, 8, 8, 8, 2, 5)
@@ -147,17 +142,5 @@ def _populate(db: Database, db_path: Path, spec: dict, rng: random.Random,
                      json.dumps({k: 1 for k in SECTION_ORDER}), tmpl_id,
                      date_format="MMM YYYY")
 
-    lang_rows = db.get_languages()
-    gen_kwargs = dict(
-        explicit_keyword_ids=kw_ids,
-        section_order=SECTION_ORDER,
-        sections_enabled={k: True for k in SECTION_ORDER},
-        bullet_overrides={},
-        included_bullets_map=bullets_map,
-        included_experience_ids=exp_ids,
-        included_education_ids=edu_ids,
-        included_project_ids=prj_ids,
-        included_languages=[{"id": l["id"]} for l in lang_rows],
-        summary_text_override=summary,
-    )
-    return Fixture(db_path, profile_id, gen_kwargs, expected, links)
+    doc = resume_doc.build(db, profile_id, kw_ids)
+    return Fixture(db_path, profile_id, doc, expected, links)

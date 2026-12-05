@@ -56,6 +56,25 @@ while typing (no updates until typing stopped), and 0.5–0.8 s per isolated key
 - At 0 mm the old and new layouts paginate the same (3 pages, text at the paper
   edge). At 8 mm Typst gives 4 pages, because the margins now apply to every page.
 
+**Resume document (1.0, 2026-12-05).** The preview now renders from the
+application's in-memory resume document (`resume/doc.py`). The UI thread
+serializes `main` (`get_state` span, ≤ 0.2 ms) and the worker builds the view
+model and compiles (`resume/render.py:render_main`). There is no DB connection,
+`get_resume_data` or override assembly per keypress any more, so the bench's
+"data" stage is just the view model (`template_render`):
+
+| | typical, 8 chars/s | typical, 20 chars/s | large, 8 chars/s | large, 20 chars/s |
+|---|---:|---:|---:|---:|
+| **Keypress → painted** (p50 / p95) | **11.0 / 12.7** | **10.6 / 11.8** | **22.7 / 25.0** | **21.6 / 22.1** |
+| ↳ data (view model) | 0.2 / 0.2 | 0.2 / 0.2 | 0.4 / 0.5 | 0.4 / 0.5 |
+| ↳ Typst engine | 5.6 / 6.4 | 5.5 / 6.3 | 16.3 / 18.0 | 15.5 / 16.1 |
+| Max event-loop lag | 5.2 | 4.6 | 5.8 | 5.0 |
+
+Headless "data" p95: 0.1 ms typical, 0.3 ms large (was DB connect 0.5 +
+`get_resume_data` 0.3–0.7 + assemble + template). Typing p95 is within run-to-run
+noise of the earlier numbers (two re-runs of typical at 8 chars/s: 12.2 and
+12.0 ms). The engine dominates.
+
 The sections below are the original baseline and trial, kept for reference.
 
 ---
@@ -75,7 +94,7 @@ Reference: the `typical` fixture. `large` may use 1.5× the budget.
 |---|---:|
 | Debounce / coalesce wait | 16 |
 | `_get_state` (UI) | 3 |
-| Data: DB connect + `get_resume_data` + assemble + template | 5 |
+| Data: view model from the document (before 1.0: DB connect + `get_resume_data` + assemble + template) | 5 |
 | **PDF engine** | **60** |
 | Hand-off + `QPdfDocument` load | 6 |
 | First page paint | 10 |
@@ -152,7 +171,7 @@ Reference: the `typical` fixture. `large` may use 1.5× the budget.
 - **Engine:** `pdf/typst_engine.py`.
 - **Template:** `templates/typst/default.typ`, a port of `default.html` + `default.css`.
 - **How to switch:** set `RESUMEGEN_PDF_ENGINE=typst` (the default is still `weasyprint`).
-  The switch is in `resume/generator.py::_render`. Any Typst error falls back to
+  The switch was in `resume/generator.py::_render` (removed in 1.0). Any Typst error fell back to
   WeasyPrint for that render.
 - **How data reaches the template:** one JSON string through `sys.inputs`. User text
   is never parsed as Typst markup.
@@ -205,7 +224,7 @@ Reference: the `typical` fixture. `large` may use 1.5× the budget.
 
 ## 4. Phase 2 backlog, ranked by measured impact
 
-Status: #1, #2 and #3 are done (see section 0). #5 is moot (WeasyPrint removed); #7 is moot (the HTML template is gone).
+Status: #1, #2 and #3 are done (see section 0). #6 is done by the 1.0 resume document (no DB reads per render). #5 is moot (WeasyPrint removed); #7 is moot (the HTML template is gone).
 
 | # | Change | Measured gain | Effort |
 |---|---|---|---|

@@ -8,8 +8,8 @@ Run:  uv run python tests/test_preview_scheduling.py
   - changes made in one turn collapse into a single render
   - changes made while a render is in flight cause exactly ONE follow-up render,
     and it uses the newest state (latest wins, no queue)
-  - the save is deferred until the preview settles, saves what was rendered,
-    and is flushed immediately when the page is hidden
+  - the save is deferred until the preview settles, saves what was rendered
+    (the resume_doc column), and is flushed immediately when the page is hidden
 """
 
 from __future__ import annotations
@@ -31,7 +31,8 @@ from PySide6.QtWidgets import QApplication  # noqa: E402
 from db.database import Database  # noqa: E402
 from perf import trace  # noqa: E402
 from tools.perf_fixtures import build_fixture  # noqa: E402
-from ui.wizard.step_preview import StepPreview, _BulletSubItem  # noqa: E402
+from ui.wizard.sections.experience import BulletItem  # noqa: E402
+from ui.wizard.step_preview import StepPreview  # noqa: E402
 
 _app = QApplication.instance() or QApplication(sys.argv)
 _tmp = Path(tempfile.mkdtemp(prefix="resumegen-sched-"))
@@ -79,7 +80,7 @@ def _new_step(save_idle_ms: int = 150) -> tuple[StepPreview, Database]:
 
 
 def _editor(step: StepPreview):
-    editor = step.findChildren(_BulletSubItem)[0].edit
+    editor = step.findChildren(BulletItem)[0].edit
     editor.moveCursor(editor.textCursor().MoveOperation.End)
     return editor
 
@@ -95,6 +96,10 @@ def _pdf_text(pdf: bytes) -> str:
     doc = QPdfDocument()
     doc.load(buf)
     return " ".join(doc.getAllText(p).text() for p in range(doc.pageCount()))
+
+
+def _saved_doc(db: Database, app_id: int) -> str:
+    return db.get_application(app_id)["resume_doc"]
 
 
 def _close(step: StepPreview, db: Database) -> None:
@@ -157,14 +162,14 @@ def test_save_is_deferred_and_saves_rendered_state() -> None:
     step, db = _new_step(save_idle_ms=300)
     try:
         app_id = step.application_id
-        before = db.get_bullet_overrides(app_id)
+        before = _saved_doc(db, app_id)
         _editor(step).insertPlainText(" Axolotl")
         assert _spin(lambda: _idle(step))
         assert step._save_timer.isActive(), "save should wait for the idle period"
-        assert db.get_bullet_overrides(app_id) == before, "saved before idle period"
+        assert _saved_doc(db, app_id) == before, "saved before idle period"
         assert _spin(lambda: not step._save_timer.isActive(), 3000)
-        saved = db.get_bullet_overrides(app_id)
-        assert any("Axolotl" in t for t in saved.values()), f"not saved: {saved}"
+        saved = _saved_doc(db, app_id)
+        assert "Axolotl" in saved, "edit not saved to resume_doc"
     finally:
         _close(step, db)
 
@@ -179,8 +184,7 @@ def test_hide_flushes_pending_save() -> None:
         step.hide()  # leaving the page / closing the window
         assert not step._save_timer.isActive()
         assert step.application_id == app_id
-        saved = db.get_bullet_overrides(app_id)
-        assert any("Pangolin" in t for t in saved.values()), f"not flushed: {saved}"
+        assert "Pangolin" in _saved_doc(db, app_id), "edit not flushed to resume_doc"
     finally:
         _close(step, db)
 

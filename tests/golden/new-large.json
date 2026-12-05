@@ -1,0 +1,355 @@
+{
+ "contact": {
+  "email": "alex@example.com",
+  "location": "Lisbon, PT",
+  "name": "Alex Example",
+  "phone": "+1 555 0100",
+  "websites": [
+   {
+    "label": "GitHub",
+    "url": "https://github.com/example"
+   },
+   {
+    "label": "Portfolio",
+    "url": "https://example.com"
+   }
+  ]
+ },
+ "education": [
+  {
+   "degree": "MSc",
+   "field": "Computer Science",
+   "school": "University 1",
+   "school_url": "https://uni1.example.edu"
+  },
+  {
+   "degree": "BSc",
+   "field": "Computer Science",
+   "school": "University 2",
+   "school_url": "https://uni2.example.edu"
+  },
+  {
+   "degree": "Certificate",
+   "field": "Computer Science",
+   "school": "University 3",
+   "school_url": "https://uni3.example.edu"
+  }
+ ],
+ "experiences": [
+  {
+   "bullets": [
+    "Billing designed savings uptime built experiments dashboards roadmap infrastructure service typescript service reliability.",
+    "Rollout postgres on-call reliability roadmap typescript rollout uptime caching roadmap migrated coöperation designed database 120ms.",
+    "Search on-call incident rust rust dashboards shipped platform ranking led python reliability.",
+    "Python 120ms customers café rust 120ms led 40% database café observability redis uptime.",
+    "Scaled improved service observability naïve led cost cost integration designed 120ms.",
+    "Cost queries 99.95% improved ranking infrastructure stakeholders résumé ranking scaled redis.",
+    "Improved dashboards billing uptime ranking database postgres kafka queries improved reliability résumé café led résumé.",
+    "Uptime api reliability stakeholders uptime résumé caching kubernetes database kubernetes stakeholders."
+   ],
+   "end": "",
+   "location": "Berlin",
+   "ongoing": true,
+   "org": "Northwind",
+   "org_desc": "Platform rust 99.95% mentoring observability typescript python onboarding.",
+   "org_url": "https://northwind.example.com",
+   "position": "Senior Software Engineer",
+   "start": "Mar 2024"
+  },
+  {
+   "bullets": [
+    "Kafka postgres latency rust 120ms billing rollout onboarding integration observability.",
+    "Latency uptime led database uptime automated postgres cost dashboards savings python typescript database on-call roadmap.",
+    "Typescript caching pipeline on-call shipped migrated reliability 3× platform.",
+    "Built automated queries observability 3× incident led savings dashboards service search.",
+    "Pipeline rust roadmap service terraform platform roadmap 40% kubernetes.",
+    "Résumé search api billing reduced savings database on-call integration billing search résumé.",
+    "Api redis database latency dashboards scaled dashboards python database shipped roadmap redis 120ms.",
+    "Naïve database shipped service platform uptime résumé latency reliability rollout."
+   ],
+   "end": "Jan 2024",
+   "location": "Lisbon",
+   "ongoing": false,
+   "org": "Contoso",
+   "org_desc": "Caching queries dashboards integration mentoring.",
+   "org_url": "",
+   "position": "Staff Engineer",
+   "start": "Mar 2022"
+  },
+  {
+   "bullets": [
+    "Reduced postgres designed platform database onboarding throughput led improved stakeholders 40% integration.",
+    "Customers database service shipped service infrastructure caching observability pipeline stakeholders savings.",
+    "Scaled led led search onboarding café built led 120ms.",
+    "Cost résumé caching queries platform designed caching python postgres api 3× api redis.",
+    "Résumé redis billing reduced mentoring on-call distributed stakeholders built infrastructure.",
+    "Search python billing led python incident rollout platform improved service on-call rust reliability.",
+    "Reliability uptime service naïve postgres latency redis distributed platform platform 40% billing billing latency integration.",
+    "99.95% pipeline billing migrated scaled reduced infrastructure reliability throughput."
+   ],
+   "end": "Jan 2022",
+   "location": "Toronto",
+   "ongoing": false,
+   "org": "Fabrikam",
+   "org_desc": "Search kafka 99.95% improved ranking rollout pipeline api infrastructure.",
+   "org_url": "https://fabrikam.example.com",
+   "position": "Backend Engineer",
+   "start": "Mar 2020"
+  },
+  {
+   "bullets": [
+    "Postgres onboarding postgres database café ranking redis rust search automated savings 3× mentoring.",
+    "Rollout database improved migrated 120ms naïve billing service mentoring café migrated.",
+    "Naïve savings kubernetes reduced distributed redis metrics observability reduced.",
+    "Typescript cost mentoring naïve platform improved roadmap distributed kubernetes scaled.",
+    "Redis infrastructure redis metrics coöperation customers kubernetes shipped caching rollout platform.",
+    "Platform on-call 40% database search 99.95% mentoring reliability service cost roadmap platform led metrics experiments.",
+    "Platform scaled reliability migrated 120ms database throughput roadmap postgres platform throughput shipped savings.",
+    "Ranking observability uptime pipeline reliability mentoring savings metrics improved service shipped ranking rust."
+   ],
+   "end": "Jan 2020",
+   "location": "Remote",
+   "ongoing": false,
+   "org": "Initech",
+   "org_desc": "Experiments typescript café database postgres on-call roadmap api.",
+   "org_url": "",
+   "position": "Platform Engineer",
+   "start": "Mar 2018"
+  },
+  {
+   "bullets": [
+    "Ranking uptime reduced queries queries kubernetes automated distributed dashboards stakeholders 40% latency caching.",
+    "Customers cost mentoring caching typescript scaled customers service scaled typescript built customers reduced.",
+    "Api savings incident scaled reliability kubernetes naïve 40% ranking search savings mentoring dashboards postgres migrated.",
+    "Metrics reliability distributed dashboards reduced kafka typescript terraform uptime 99.95% uptime designed built rust onboarding.",
+    "Integration redis roadmap savings latency terraform redis caching café roadmap billing improved savings.",
+    "99.95% kubernetes typescript naïve observability kafka postgres experiments distributed rust cost.",
+    "Coöperation savings rollout customers coöperation cost postgres automated dashboards on-call on-call scaled.",
+    "3× 99.95% typescript search dashboards pipeline api dashboards terraform café python."
+   ],
+   "end": "Jan 2018",
+   "location": "Austin",
+   "ongoing": false,
+   "org": "Globex",
+   "org_desc": "Naïve postgres designed led integration queries.",
+   "org_url": "https://globex.example.com",
+   "position": "Tech Lead",
+   "start": "Mar 2016"
+  },
+  {
+   "bullets": [
+    "Reliability migrated automated stakeholders built throughput scaled caching metrics automated ranking roadmap savings mentoring customers.",
+    "Café customers 40% naïve python improved typescript uptime api latency scaled stakeholders throughput database.",
+    "Coöperation database coöperation built integration naïve reduced migrated onboarding savings 120ms platform distributed typescript cost.",
+    "Reliability kafka coöperation infrastructure rust platform search designed stakeholders.",
+    "Uptime 3× billing observability throughput dashboards savings kafka caching experiments mentoring built.",
+    "Migrated café onboarding latency reduced coöperation billing billing automated rollout shipped 120ms rollout.",
+    "Integration infrastructure experiments naïve improved 40% pipeline billing cost onboarding cost designed on-call led database.",
+    "Redis migrated api terraform automated typescript onboarding queries ranking redis on-call platform typescript résumé service."
+   ],
+   "end": "Jan 2016",
+   "location": "Dublin",
+   "ongoing": false,
+   "org": "Umbrella",
+   "org_desc": "Throughput terraform 3× designed redis typescript.",
+   "org_url": "",
+   "position": "Software Engineer II",
+   "start": "Mar 2014"
+  },
+  {
+   "bullets": [
+    "120ms coöperation onboarding designed reliability kubernetes platform python database stakeholders billing billing latency led.",
+    "Infrastructure kubernetes kubernetes api python 40% queries mentoring reliability roadmap café résumé metrics.",
+    "Designed scaled infrastructure postgres typescript customers scaled 99.95% observability café.",
+    "120ms distributed observability 40% experiments 99.95% led platform throughput cost terraform résumé reliability billing.",
+    "Terraform coöperation automated led pipeline billing uptime stakeholders naïve api python résumé reliability dashboards coöperation.",
+    "Cost automated mentoring pipeline 120ms automated rollout résumé python on-call latency database service.",
+    "Cost 99.95% mentoring 3× naïve shipped migrated automated reliability.",
+    "Latency database infrastructure pipeline distributed redis rollout customers led designed postgres typescript kafka naïve 3×."
+   ],
+   "end": "Jan 2014",
+   "location": "Berlin",
+   "ongoing": false,
+   "org": "Hooli",
+   "org_desc": "40% typescript integration 40% caching.",
+   "org_url": "https://hooli.example.com",
+   "position": "Senior Software Engineer",
+   "start": "Mar 2012"
+  },
+  {
+   "bullets": [
+    "Search metrics on-call dashboards platform postgres metrics dashboards search mentoring 99.95% onboarding queries experiments.",
+    "Onboarding ranking incident caching built 40% kubernetes platform postgres improved incident café kubernetes dashboards designed.",
+    "Terraform caching latency queries kubernetes queries dashboards shipped built.",
+    "Terraform savings stakeholders savings café postgres rust pipeline shipped.",
+    "Naïve onboarding distributed python integration résumé shipped redis api customers python roadmap distributed.",
+    "Résumé automated infrastructure python postgres led designed database kubernetes infrastructure search caching stakeholders caching.",
+    "Pipeline infrastructure rust kubernetes 3× ranking redis on-call incident 40% stakeholders metrics integration.",
+    "Café naïve 40% 99.95% typescript latency api observability integration designed api reduced infrastructure rollout."
+   ],
+   "end": "Jan 2012",
+   "location": "Lisbon",
+   "ongoing": false,
+   "org": "Vandelay",
+   "org_desc": "120ms dashboards pipeline automated ranking distributed stakeholders cost.",
+   "org_url": "",
+   "position": "Staff Engineer",
+   "start": "Mar 2010"
+  }
+ ],
+ "keywords": [
+  "Skill00",
+  "Skill01",
+  "Skill02",
+  "Skill03",
+  "Skill04",
+  "Skill05",
+  "Skill06",
+  "Skill07",
+  "Skill08",
+  "Skill09",
+  "Skill10",
+  "Skill11",
+  "Skill12",
+  "Skill13",
+  "Skill14",
+  "Skill15",
+  "Skill16",
+  "Skill17",
+  "Skill18",
+  "Skill19",
+  "Skill20",
+  "Skill21",
+  "Skill22",
+  "Skill23",
+  "Skill24",
+  "Skill25",
+  "Skill26",
+  "Skill27",
+  "Skill28",
+  "Skill29",
+  "Skill30",
+  "Skill31",
+  "Skill32",
+  "Skill33",
+  "Skill34",
+  "Skill35",
+  "Skill36",
+  "Skill37",
+  "Skill38",
+  "Skill39",
+  "Skill40",
+  "Skill41",
+  "Skill42",
+  "Skill43",
+  "Skill44",
+  "Skill45",
+  "Skill46",
+  "Skill47",
+  "Skill48",
+  "Skill49",
+  "Skill50",
+  "Skill51",
+  "Skill52",
+  "Skill53",
+  "Skill54",
+  "Skill55",
+  "Skill56",
+  "Skill57",
+  "Skill58",
+  "Skill59"
+ ],
+ "languages": [
+  {
+   "level": "Native",
+   "name": "English"
+  },
+  {
+   "level": "C1",
+   "name": "Portuguese"
+  },
+  {
+   "level": "B2",
+   "name": "German"
+  }
+ ],
+ "projects": [
+  {
+   "end": "",
+   "link": "https://github.com/example/project-5",
+   "name": "Project 5",
+   "ongoing": true,
+   "start": "Jan 2025",
+   "text": "40% integration metrics 99.95% improved rust reliability built kubernetes built python incident."
+  },
+  {
+   "end": "",
+   "link": "https://github.com/example/project-4",
+   "name": "Project 4",
+   "ongoing": true,
+   "start": "Jan 2024",
+   "text": "Savings terraform 3× designed customers 40% uptime savings 3× metrics migrated incident."
+  },
+  {
+   "end": "",
+   "link": "https://github.com/example/project-3",
+   "name": "Project 3",
+   "ongoing": true,
+   "start": "Jan 2023",
+   "text": "Queries kubernetes python 99.95% kubernetes shipped incident customers 40% rust scaled caching redis service automated distributed."
+  },
+  {
+   "end": "",
+   "link": "https://github.com/example/project-2",
+   "name": "Project 2",
+   "ongoing": true,
+   "start": "Jan 2022",
+   "text": "Automated improved 99.95% cost 120ms led reduced reduced improved caching scaled improved."
+  },
+  {
+   "end": "",
+   "link": "https://github.com/example/project-1",
+   "name": "Project 1",
+   "ongoing": true,
+   "start": "Jan 2021",
+   "text": "Cost infrastructure savings roadmap 40% incident throughput scaled mentoring uptime billing database throughput 3× migrated kubernetes caching observability."
+  },
+  {
+   "end": "",
+   "link": "https://github.com/example/project-0",
+   "name": "Project 0",
+   "ongoing": true,
+   "start": "Jan 2020",
+   "text": "Typescript queries savings cost billing improved observability migrated coöperation billing customers kafka 99.95% service postgres uptime."
+  }
+ ],
+ "section_order": [
+  "contact",
+  "summary",
+  "experience",
+  "education",
+  "languages",
+  "projects",
+  "keywords"
+ ],
+ "sections_enabled": {
+  "contact": true,
+  "education": true,
+  "experience": true,
+  "keywords": true,
+  "languages": true,
+  "projects": true,
+  "summary": true
+ },
+ "style": {
+  "font_size": 11.0,
+  "fonts": [
+   "Noto Sans"
+  ],
+  "margin_bottom": 8.0,
+  "margin_left": 8.0,
+  "margin_right": 8.0,
+  "margin_top": 8.0
+ },
+ "summary": "Kafka python roadmap rust kubernetes 40% api throughput search service on-call 40% distributed latency infrastructure observability built metrics infrastructure dashboards platform distributed integration incident built metrics kubernetes stakeholders distributed."
+}

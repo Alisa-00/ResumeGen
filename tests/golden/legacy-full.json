@@ -1,0 +1,108 @@
+{
+ "contact": {
+  "email": "alex+jobs@example.com",
+  "location": "Remote",
+  "name": "Alex Example",
+  "phone": "+1 555 0199",
+  "websites": [
+   {
+    "label": "Portfolio",
+    "url": "https://example.com/cv"
+   }
+  ]
+ },
+ "education": [
+  {
+   "degree": "MEng",
+   "field": "",
+   "school": "University 1",
+   "school_url": "https://uni1.example.edu"
+  }
+ ],
+ "experiences": [
+  {
+   "bullets": [
+    "Postgres uptime distributed coöperation queries pipeline terraform reliability reduced 40% metrics roadmap.",
+    "Rewrote bullet five for this job."
+   ],
+   "end": "Jan 2024",
+   "location": "Lisbon",
+   "ongoing": false,
+   "org": "Contoso",
+   "org_desc": "",
+   "org_url": "https://contoso.example.com",
+   "position": "Staff Engineer",
+   "start": "Mar 2022"
+  },
+  {
+   "bullets": [
+    "Savings migrated on-call savings 40% infrastructure 40% ranking experiments.",
+    "Designed billing roadmap redis shipped résumé python 99.95% on-call automated 3× 40% on-call roadmap migrated.",
+    "Tailored bullet three.",
+    "Improved postgres onboarding 99.95% on-call reliability experiments built python kafka throughput database migrated."
+   ],
+   "end": "",
+   "location": "Berlin",
+   "ongoing": true,
+   "org": "Northwind",
+   "org_desc": "Custom description",
+   "org_url": "https://northwind.example.com",
+   "position": "Senior Software Engineer",
+   "start": "Mar 2024"
+  }
+ ],
+ "keywords": [
+  "Skill04",
+  "Skill01",
+  "Skill08"
+ ],
+ "languages": [
+  {
+   "level": "C1",
+   "name": "German"
+  },
+  {
+   "level": "Native",
+   "name": "English"
+  }
+ ],
+ "projects": [
+  {
+   "end": "",
+   "link": "https://github.com/example/project-1",
+   "name": "Project 1",
+   "ongoing": true,
+   "start": "Jan 2021",
+   "text": "Résumé observability uptime built api typescript service uptime stakeholders rust on-call pipeline api api."
+  }
+ ],
+ "section_order": [
+  "contact",
+  "experience",
+  "summary",
+  "projects",
+  "education",
+  "keywords",
+  "languages"
+ ],
+ "sections_enabled": {
+  "contact": true,
+  "education": true,
+  "experience": true,
+  "keywords": true,
+  "languages": true,
+  "projects": false,
+  "summary": true
+ },
+ "style": {
+  "font_size": 11.0,
+  "fonts": [
+   "Noto Sans"
+  ],
+  "margin_bottom": 8.0,
+  "margin_left": 8.0,
+  "margin_right": 8.0,
+  "margin_top": 8.0
+ },
+ "summary": "Tailored summary for Initech."
+}
