@@ -38,6 +38,8 @@ uv run python tests/test_matrix.py --quiet    # edge-value matrix: every call x 
 uv run python tests/test_matrix_ui.py --quiet # same for user actions (Qt, offscreen)
 uv run python tests/test_ats.py               # ATS rules, report, offline guard (no Qt)
 uv run python tests/test_ats_pdf.py           # ATS checker on rendered PDFs (QtPdf, offscreen)
+uv run python tests/test_pdf_reader.py        # pdf/read.py: Typst output, operators, damaged input
+uv run python tests/test_ats_corpus.py        # crafted bad templates: recall + default precision (--table)
 uv run python tests/test_template_editor.py   # template editor (offscreen)
 ```
 
@@ -226,7 +228,11 @@ resumegen/
 │   ├── model.py         # Finding, Location, Report
 │   ├── facts.py         # PdfFacts, TypstFacts, CheckInput, normalize(), required_strings()
 │   ├── headings.py      # standard section heading synonyms
-│   └── rules/           # RULES registry: parse.py, template.py, content.py
+│   ├── truth.py         # Truth: what the resume says (name, jobs, dates, skills), from view + main
+│   ├── simparse.py      # a basic ATS parser simulated on the extracted text → ParsedResume
+│   ├── parsed.py        # ParsedResume, compare(parsed, truth) -> Comparison (field-level)
+│   └── rules/           # RULES registry: parse, template, content (fast); structure,
+│                        #   geometry, simulated (settled); deep; _pdf (PdfDoc helpers)
 ├── ui/
 │   ├── ui.py           # Main window, navigation
 │   ├── widgets.py      # Reusable UI components
@@ -248,10 +254,13 @@ resumegen/
 │   ├── doc.py          # resume document: build, load, promote, refresh, use_template
 │   ├── render.py       # main → view model → PDF (worker thread, no DB); check_rendered()
 │   ├── sample.py       # synthetic "Alex Example" resume (template editor preview)
+│   ├── fixtures.py     # ATS deep tier: resume variants + metamorphic relations, rasters
 │   └── sections/       # section-kind registry, one Qt-free module per kind
 ├── pdf/
 │   ├── typst_engine.py # view model → PDF via Typst; style_view(), layout_view()
 │   ├── extract.py      # PDF → page text for the ATS checker (QtPdf, worker thread)
+│   ├── read.py         # pure-Python PDF reader for the checker: runs, fonts, links, tags
+│   ├── raster.py       # ATS deep tier: page ink not explained by text/shapes (QtPdf)
 │   └── display.py      # PDF preview
 ├── templates/
 │   ├── templates.py    # format_date()
@@ -338,8 +347,10 @@ page; 0 mm is supported.
 Layout options (`style.layout`) are read with `opt(key, default)`, so data
 without them still renders. **With default options the PDF must stay
 byte-identical** to before (apart from its timestamps / IDs): existing
-templates and documents rely on it. Run `tests/test_pdf_correctness.py` and
-`tests/test_ats_pdf.py` after changes.
+templates and documents rely on it. Keep an `ats-mark(kind)` before each
+section (the ATS checker's section positions). Run
+`tests/test_pdf_correctness.py`, `tests/test_ats_pdf.py` and
+`tests/test_ats_corpus.py` after changes.
 
 ### Templates
 
@@ -386,39 +397,77 @@ After each preview render the PDF is checked locally (`ats/`): the editors
 show a verdict bar (pass / warn / fail) and, under Details, the findings with
 "How to fix" and Show.
 
-- **Flow** (`ui/render_loop.py`): render → preview → `CHECK_DELAY_MS` later, if
-  nothing changed meanwhile, a check task: `resume/render.py:check_rendered()`
-  = `pdf/extract.py:pdf_facts()` (QtPdf page text) + `ats.check()`. Reports for
-  stale states are never computed or are dropped. Download never consults it.
-- **Input**: `CheckInput(main, view, pdf, typst, scope, today)`. Rules see only
-  this, never the DB or the file system.
+- **Tiers** (`Rule.tier`, `ats.check(inp, tier)`; `ui/render_loop.py`):
+  - `fast`: render → preview → `CHECK_DELAY_MS` later, if nothing changed
+    meanwhile, a check task: `resume/render.py:check_rendered()` =
+    `pdf/extract.py:pdf_facts()` (QtPdf page text) + the fast rules. Emits
+    `checked`; the bar dims while it is owed.
+  - `settled`: `SETTLE_MS` after the fast report, if still nothing changed:
+    `pdf/read.py:read_pdf()` (positions, colours, fonts, links, tags) + the
+    structure, geometry and simulated-parser rules. Emits
+    `refined(token, fast.merge(settled))`; never dims the bar.
+  - `deep`: on demand only (the bar's "Deep check", one at a time):
+    `resume/fixtures.py:deep_facts()` renders ~8 variants of the resume and
+    rasters the pages (`pdf/raster.py`). Also merged via `refined`.
+  Reports for stale states are never computed or are dropped. Download never
+  consults them. `check_rendered` caches the page text and the `PdfDoc` on the
+  `Rendered` (`Rendered.cache`), so later tiers don't extract again.
+- **Input**: `CheckInput(main, view, pdf, typst, scope, today, doc, deep)`.
+  `doc` (settled, deep) is a `pdf/read.py:PdfDoc` or None (unreadable: those
+  rules skip); `deep` is `resume/fixtures.py:DeepFacts`. Cached properties:
+  `expected`, `text`, `truth`, `parsed` (`ats/simparse.py`), `comparison`.
+  Rules see only this, never the DB or the file system. `ats/` never imports
+  `pdf/` or Qt: the doc is duck-typed (`ats/rules/_pdf.py`).
+- **Section markers**: the built-in template places `ats-mark(kind)`
+  (`theme.typ`), an invisible `metadata` with the position where each section
+  starts; `compile_resume` queries `<ats-section>` into `TypstFacts.sections`
+  (`section-order`). It has no size: the PDF is unchanged. Custom templates
+  without markers get no `section-order` finding.
+- **The PDF reader** (`pdf/read.py`) reads what Typst writes: classic xref,
+  FlateDecode, Type0/Identity-H fonts with ToUnicode, simple fonts, form
+  XObjects, marked content (artifacts, MCIDs), the structure tree, link
+  annotations. Anything else is listed in `PdfDoc.unsupported` and the rules
+  that need it skip (`doc.supports(...)`): never a false finding. Only
+  `PdfReadError` escapes. Limits: `MAX_PAGES`, `MAX_CONTENT_BYTES`.
 - **Scopes / severities**: rule scope `template` (parse rules on the extracted
   text, template rules on style / layout) or `content` (the resume's data).
   The resume editor runs `scope="all"`, the template editor `"template"`.
   Severity `fail` (an ATS would likely lose data) or `warn`. `Report.passed` =
   no fail. A rule that raises becomes one `checker-error` fail, never a crash.
 - **Adding an ATS rule**:
-  1. Write a function `check(inp) -> list[Issue]` in `ats/rules/parse.py`,
-     `template.py` or `content.py`, decorated with `@rule(id, scope, severity,
-     title)` (`ats/rules/_base.py`). Give each `Issue` a message, a "how to fix"
-     hint and, if it can be pointed at, a `Location(kind, uid, field)`.
+  1. Write a function `check(inp) -> list[Issue]` in the module of its tier
+     (fast: `parse.py`, `template.py`, `content.py`; settled: `structure.py`,
+     `geometry.py`, `simulated.py`; deep: `deep.py`), decorated with
+     `@rule(id, scope, severity, title, tier=...)` (`ats/rules/_base.py`).
+     Pick the cheapest tier whose facts it needs: per-keystroke work must stay
+     in the `ats` bench budget. Give each `Issue` a message, a "how to fix"
+     hint and, if it can be pointed at, a `Location(kind, uid, field)`. New
+     rules start as `warn`.
   2. It is registered by the module's `RULES` list (`ats/rules/__init__.py`
      collects them; ids are unique). Order = report order within a severity.
   3. Add a passing and a failing case to `tests/test_ats.py`
-     (`test_every_rule_has_a_failing_case` enforces the latter).
-  4. If its `Location` is new, make Show handle it
+     (`test_every_rule_has_a_failing_case` enforces the latter; settled rules
+     edit the sample's `PdfDoc`, see `settled()` / `edit_runs()` there).
+  4. Precision: the built-in template must give no finding from it on the
+     sample and the perf fixtures, in every date format and layout option
+     (`tests/test_ats_corpus.py` checks the default case); if it detects a
+     template problem, add a case to `tests/ats_corpus/` (a `case.json` with
+     `expect`, plus a `patch` of the built-in files or whole `.typ` files).
+  5. If its `Location` is new, make Show handle it
      (`StepPreview.show_location`, `TemplateEditor.show_location`).
-- **Offline rule**: `ats/`, `pdf/extract.py`, `templates/files.py`,
-  `resume/sample.py` and the new UI modules (`ui/ats`, `ui/render_loop.py`,
+- **Offline rule**: `ats/`, `pdf/extract.py`, `pdf/read.py`, `pdf/raster.py`,
+  `templates/files.py`, `resume/sample.py`, `resume/fixtures.py` and the UI modules (`ui/ats`, `ui/render_loop.py`,
   `ui/editor_frame.py`, `ui/template_editor`) import no network module; an AST
   scan in `tests/test_ats.py` enforces it, and the checker tests run with
   sockets patched to raise.
-- **Future online checks** (constraints, nothing built): online providers
-  will be opt-in, off by default, configured per machine (like
-  `~/.resume_orchestrator_sync.json`), never in `app_settings` (synced). They
-  get only a locally garbled input (PII replaced by consistent placeholders,
-  structure, dates and lengths kept; the reverse map stays local).
-  `Report.to_json()` and `Finding` must stay stable, serializable dataclasses.
+- **Future online checks** (planned in `docs/plans/ats-online.md`, nothing
+  built): online providers will be opt-in, off by default, configured per
+  machine (like `~/.resume_orchestrator_sync.json`), never in `app_settings`
+  (synced). They get only a locally garbled input (PII replaced by consistent
+  same-shape placeholders, dates shifted as a whole; the reverse map stays
+  local), reviewed by the user before one request per provider.
+  `Report.to_json()` and `Finding` must stay stable, serializable dataclasses;
+  `ats/truth.py` / `ats/parsed.py` are shared with that plan.
 
 ---
 
@@ -471,8 +520,9 @@ Optional, off by default, never required for local use. See `sync/` and
   opens no DB connection.
 - Typst compile releases the GIL; keep heavy pure-Python work out of the render
   worker, it stalls the UI thread.
-- Bench: `tools/bench_preview.py` (stages include `ats_extract` / `ats_rules`;
-  keypress → painted excludes the check); correctness:
+- Bench: `tools/bench_preview.py` (stages include `ats_extract` / `ats_rules`
+  and the settled tier's `ats_read` / `ats_settled_rules`, budget `settled`;
+  keypress → painted excludes the checks); correctness:
   `tests/test_pdf_correctness.py`.
   Results and the deferred work list: `docs/perf/preview-baseline.md`.
 

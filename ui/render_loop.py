@@ -17,17 +17,26 @@ The preview comes first, then the ATS report:
      loaded and painted, not the tail of the render task: QtPdf's text
      extraction holds the GIL through each call (and PDFium's global lock), so
      overlapping the UI thread's load and paint of the same PDF delays them.
+  3. SETTLE_MS after that report, if still nothing changed, the settled tier
+     (ats/__init__.py: the PDF reader, geometry, the simulated parser) runs
+     as one more task and ``refined(token, fast + settled)`` is emitted. It
+     never dims the bar: ``checking()`` is about the fast report only.
+  4. deep_check() (the bar's Deep check button) runs the deep tier on the
+     newest state and emits ``refined(token, current + deep)``; the deep
+     findings stay until the next change.
 Reports older than one already applied are dropped. A render error emits
 ``failed(token, message)``. The workers open no database connection.
 """
 
 from __future__ import annotations
 
+import contextlib
 import sys
 from collections.abc import Callable
 
 from PySide6.QtCore import QObject, QRunnable, QThreadPool, QTimer, Signal
 
+from ats import Report
 from perf import trace
 from resume.render import check_rendered, render_full
 
@@ -35,6 +44,8 @@ COALESCE_MS = 0
 # After a preview is handed to the UI: let it load and paint before the ATS
 # check competes for the GIL. Edits within this time skip the check.
 CHECK_DELAY_MS = 25
+# The settled tier waits for typing to pause: its pure-Python work holds the GIL.
+SETTLE_MS = 400
 
 
 class _Latest:
@@ -79,24 +90,31 @@ class _Task(QRunnable):
 class _CheckTask(QRunnable):
     """Check one rendered state, unless a newer change came in meanwhile."""
 
-    def __init__(self, rendered: object, token: int, change: int, latest: _Latest, scope: str):
+    def __init__(self, rendered: object, token: int, change: int, latest: _Latest, scope: str,
+                 tier: str = "fast"):
         super().__init__()
         self.rendered = rendered
         self.token = token
         self.change = change
         self.latest = latest
         self.scope = scope
+        self.tier = tier
         self.sigs = _Sig()
 
     def run(self) -> None:
         if self.latest.change == self.change:  # still the newest state
             try:
-                with trace.bind(self.token):
-                    report: object = check_rendered(self.rendered, self.scope)
+                span = trace.span(f"ats_{self.tier}", self.token) if self.tier != "fast" \
+                    else contextlib.nullcontext()
+                with trace.bind(self.token), span:
+                    report: object = check_rendered(self.rendered, self.scope,
+                                                    tier=self.tier)
             except Exception as e:  # noqa: BLE001 - a checker failure never breaks the preview
                 print(f"[ATS] check failed: {type(e).__name__}: {e}", file=sys.stderr)
                 report = e
             self.sigs.checked.emit(self.token, report)
+        elif self.tier != "fast":
+            self.sigs.checked.emit(self.token, None)  # skipped: the caller still hears back
         self.sigs.finished.emit()
 
 
@@ -104,7 +122,9 @@ class RenderLoop(QObject):
     started = Signal(int)  # (token) a render task was started: dim the last report now
     rendered = Signal(int, object)  # (token, resume.render.Rendered)
     checked = Signal(int, object)  # (token, ats.Report | Exception)
+    refined = Signal(int, object)  # (token, ats.Report): the report plus a later tier's
     failed = Signal(int, str)  # (token, error text)
+    deep_running = Signal(bool)
 
     def __init__(self, get_main_json: Callable[[], str], scope: str = "all", parent=None):
         super().__init__(parent)
@@ -127,6 +147,13 @@ class RenderLoop(QObject):
         self._check_timer.setSingleShot(True)
         self._check_timer.setInterval(CHECK_DELAY_MS)
         self._check_timer.timeout.connect(self._start_check)
+        self._last_rendered: tuple[object, int, int] | None = None  # (rendered, token, change)
+        self._current: tuple[int, Report] | None = None  # newest state's report so far
+        self._deep_token = 0  # token a deep check runs for (0: none)
+        self._settle_timer = QTimer(self)
+        self._settle_timer.setSingleShot(True)
+        self._settle_timer.setInterval(SETTLE_MS)
+        self._settle_timer.timeout.connect(self._start_settled)
 
     # ── state ─────────────────────────────────────────────────────────
 
@@ -158,6 +185,8 @@ class RenderLoop(QObject):
         self._latest.change += 1
         self._dirty = True
         self._check_pending = True
+        self._settle_timer.stop()
+        self._current = None
         if not self._render_in_flight and not self._render_timer.isActive():
             self._render_timer.start()
 
@@ -189,6 +218,7 @@ class RenderLoop(QObject):
     def _on_rendered(self, token: int, rendered: object, change: int) -> None:
         trace.mark("ui_recv", token)
         self._render_in_flight = False
+        self._last_rendered = (rendered, token, change)
         self.rendered.emit(token, rendered)  # the preview loads the PDF here
         if self._latest.change == change:  # no newer edit: check this state soon
             self._pending_check = (rendered, token, change)
@@ -220,3 +250,56 @@ class RenderLoop(QObject):
         self._report_token = token
         self._check_pending = self._dirty or token != self._regen_token
         self.checked.emit(token, report)
+        if isinstance(report, Report) and self._is_current(token):
+            self._current = (token, report)
+            self._settle_timer.start()
+
+    # ── later tiers ───────────────────────────────────────────────────
+
+    def _is_current(self, token: int) -> bool:
+        """``token`` is the newest rendered state and nothing changed since."""
+        last = self._last_rendered
+        return (last is not None and last[1] == token and token == self._regen_token
+                and self._latest.change == last[2] and not self._dirty)
+
+    def _start_tier(self, tier: str, done: Callable[[int, object], None]) -> bool:
+        if self._last_rendered is None or self._current is None:
+            return False
+        rendered, token, change = self._last_rendered
+        if not self._is_current(token) or self._current[0] != token:
+            return False
+        task = _CheckTask(rendered, token, change, self._latest, self.scope, tier)
+        task.sigs.checked.connect(done)
+        self._start(task)
+        return True
+
+    def _start_settled(self) -> None:
+        self._start_tier("settled", self._on_tier_done)
+
+    def _on_deep_done(self, token: int, report: object) -> None:
+        self._deep_token = 0
+        self.deep_running.emit(False)
+        self._on_tier_done(token, report)
+
+    def _on_tier_done(self, token: int, report: object) -> None:
+        """A settled or deep report: merged into the shown one if still current."""
+        if not isinstance(report, Report) or self._current is None or \
+                self._current[0] != token or not self._is_current(token):
+            return
+        merged = self._current[1].merge(report)
+        self._current = (token, merged)
+        self.refined.emit(token, merged)
+
+    def deep_check(self) -> bool:
+        """Run the deep tier on the newest state (False: not now: a render
+        or check is pending, or a deep check is running)."""
+        if self._deep_token or not self.idle() or self._check_pending:
+            return False
+        if not self._start_tier("deep", self._on_deep_done):
+            return False
+        self._deep_token = self._current[0] if self._current else 0
+        self.deep_running.emit(True)
+        return True
+
+    def deep_checking(self) -> bool:
+        return bool(self._deep_token)

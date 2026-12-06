@@ -341,6 +341,8 @@ Setup and isolation (local DB, sync config, server snapshots): see
 ```bash
 uv run python tests/test_ats.py               # rules, report, offline guard (no Qt)
 uv run python tests/test_ats_pdf.py           # checker on rendered PDFs (QtPdf, offscreen)
+uv run python tests/test_pdf_reader.py        # the checker's PDF reader (no Qt)
+uv run python tests/test_ats_corpus.py --table # crafted bad templates: recall, default precision
 uv run python tests/test_template_editor.py   # template editor (offscreen)
 QT_QPA_PLATFORM=offscreen uv run python tools/bench_preview.py --typing --interval 125 50 --chars 40
 ```
@@ -358,6 +360,10 @@ QT_QPA_PLATFORM=offscreen uv run python tools/bench_preview.py --typing --interv
 | Bar / panel / Show; template picker; reopen; Refresh tracks the pick | `test_entry_points.py::test_ats_*`, `::test_template_picker*` |
 | Template editor: layout, source, errors, package import, save, prompts | `test_template_editor.py` |
 | No network | `test_ats.py` (AST import scan, sockets patched), `test_ats_pdf.py`, `test_template_editor.py` |
+| Settled tier after the fast report, no dimming; Deep check one at a time, never applied to a changed state | `test_preview_scheduling.py::test_settled_*`, `::test_change_before_settling_*`, `::test_deep_check_*` |
+| Extended rules: each found, none on the built-in template | `test_ats.py` (per rule), `test_ats_corpus.py` (crafted templates, 5 layouts of the default) |
+| PDF reader on Typst output and damaged input | `test_pdf_reader.py`, `test_matrix.py` (`pdf.read_pdf`, `ats.simparse.parse`, `ats.check(settled)`) |
+| Settled tier budget | `tools/bench_preview.py` (`settled` stage: 60 / 90 ms) |
 
 ### Manual — `uv run python main.py`, on a COPY of a real database
 
@@ -385,6 +391,17 @@ QT_QPA_PLATFORM=offscreen uv run python tools/bench_preview.py --typing --interv
 7. **Perf:** type quickly in a bullet. The preview stays as responsive as
    before (§5.5 numbers in `docs/perf/preview-baseline.md`), and the bar
    settles on the final state.
+8. **Settled tier:** stop typing. About half a second later the report may
+   gain findings from the PDF itself (Details), without the bar dimming.
+   With the default template there are none.
+9. **Hidden text:** in a customized source, add
+   `#text(fill: white)[kubernetes terraform]` before the section loop. After
+   the pause the bar is amber with `hidden-text`.
+10. **Sidebar:** step 4's grid also gives `columns` and `section-order`
+    after the pause.
+11. **Deep check:** click Deep check on the built-in template. The button is
+    disabled for a fraction of a second, then re-enabled; no new findings.
+    Edit the resume while a deep check runs: its result is not shown.
 
 #### Results
 - Not run yet.

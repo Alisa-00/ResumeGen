@@ -1,0 +1,5 @@
+{"about": "The built-in template, unchanged: none of the extended rules may fire.",
+ "expect": [],
+ "absent": "extended",
+ "layouts": [{}, {"date_position": "below"}, {"skills_style": "list"}, {"paper": "us-letter"},
+             {"contact_align": "left", "heading_upper": false, "heading_rule": false}]}

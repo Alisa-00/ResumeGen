@@ -1,0 +1,2 @@
+{"about": "A two-column layout with a sidebar: position-based parsers interleave the columns.",
+ "expect": ["reading-order", "columns", "section-order"]}

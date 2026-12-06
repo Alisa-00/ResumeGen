@@ -56,6 +56,7 @@ BUDGET_STAGES = {
     "handoff_load": 6,  # worker done -> QPdfDocument loaded
     "paint": 10,
     "ats": 20,  # ats_extract + ats_rules, after the preview (not in keypress -> painted)
+    "settled": 60,  # ats_read + ats_settled_rules, once typing pauses (SETTLE_MS)
 }
 BUDGET_E2E_P95 = 100
 BUDGET_LOOP_LAG_MAX = 16
@@ -134,6 +135,8 @@ def bench_stages(size: str, runs: int, workdir: Path) -> dict:
                 rendered = render_full(main_json)
             with trace.span("ats"):
                 check_rendered(rendered)
+            with trace.span("settled"):  # pdf/read.py + the settled rules, after SETTLE_MS
+                check_rendered(rendered, tier="settled")
     toks = by_token(trace.records())
 
     def stage_rows(tokens: list[int]) -> dict[str, list[float]]:
@@ -147,13 +150,16 @@ def bench_stages(size: str, runs: int, workdir: Path) -> dict:
             rows["ats_extract"].append(dur_ms(ev, "ats_extract"))
             rows["ats_rules"].append(dur_ms(ev, "ats_rules"))
             rows["ats"].append(dur_ms(ev, "ats"))
+            rows["ats_read"].append(dur_ms(ev, "ats_read"))
+            rows["ats_settled_rules"].append(dur_ms(ev, "ats_settled_rules"))
+            rows["settled"].append(dur_ms(ev, "settled"))
         return rows
 
     warm = {k: summarize(v) for k, v in stage_rows(list(range(1, runs + 1))).items()}
     cold = {k: v[0] for k, v in stage_rows([0]).items()}
     checks = {
         stage: (warm[stage]["p95"], budget_for(stage, size))
-        for stage in ("data", "engine", "ats")
+        for stage in ("data", "engine", "ats", "settled")
     }
     return {"fixture": size, "runs": runs,
             "warm": warm, "cold": cold, "checks": checks}
@@ -326,6 +332,10 @@ def _typing_metrics(recs: list[dict], size: str) -> dict:
             stages["ats_extract"].append(dur_ms(ev, "ats_extract"))
             stages["ats_rules"].append(dur_ms(ev, "ats_rules"))
             stages["ats"].append(dur_ms(ev, "ats_extract") + dur_ms(ev, "ats_rules"))
+        if "ats_settled" in ev:  # the settled tier ran (typing paused for SETTLE_MS)
+            stages["ats_read"].append(dur_ms(ev, "ats_read"))
+            stages["ats_settled_rules"].append(dur_ms(ev, "ats_settled_rules"))
+            stages["settled"].append(dur_ms(ev, "ats_settled"))
 
     # Saves are deferred (SAVE_IDLE_MS), so they are not tied to a render.
     stages["save (deferred)"] = [r["dur"] / MS for r in recs if r["ev"] == "save"]

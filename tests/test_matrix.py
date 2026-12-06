@@ -47,11 +47,13 @@ ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(ROOT))
 
 import ats  # noqa: E402
+from ats import simparse  # noqa: E402
+from ats.rules._pdf import lines as _lines  # noqa: E402
 from db.database import Database  # noqa: E402
 from db.migrations.m1_resume_doc import MigrationBlocked  # noqa: E402
 from perf import trace  # noqa: E402
 from resume import doc as rd  # noqa: E402
-from resume.render import render_main, view_model  # noqa: E402
+from resume.render import render_full, render_main, view_model  # noqa: E402
 from resume.sample import sample_main  # noqa: E402
 from resume.sections import REGISTRY, diff, reset  # noqa: E402
 from resume.sections import contact as s_contact  # noqa: E402
@@ -69,6 +71,7 @@ from version import (  # noqa: E402
     is_compatible,
     version_str,
 )
+from pdf.read import MAX_PAGES, PdfReadError, read_pdf  # noqa: E402
 from pdf.typst_engine import LAYOUT_DEFAULTS, layout_view, render_pdf, style_view  # noqa: E402
 from templates.files import MAX_FILE_BYTES, MAX_FILES, check_offline, validate_files  # noqa: E402
 
@@ -2589,6 +2592,138 @@ def _():
     pages = tuple(LONG_WORDS for _ in range(50))
     report = timed(lambda: _ats_report(_ats_input(main, pages)), 5)
     check(not report.passed, "content missing from the text was not reported")
+
+
+# ── ATS checker, extended (docs/plans/ats-checker-extended.md) ───────────
+
+_SAMPLE_PDF: list[bytes] = []
+
+
+def _sample_pdf() -> bytes:
+    if not _SAMPLE_PDF:
+        _SAMPLE_PDF.append(render_full(json.dumps(sample_main())).pdf)
+    return _SAMPLE_PDF[0]
+
+
+@case("pdf.read_pdf", "happy", "the sample's PDF: every page, run, font and link")
+def _():
+    doc = read_pdf(_sample_pdf())
+    check(len(doc.pages) == 1 and doc.unsupported == () and doc.tagged, f"{doc.unsupported}")
+    check(any(r.text == "ALEX EXAMPLE" for r in doc.runs), "name not read")
+
+
+@case("pdf.read_pdf", "zero", "empty bytes: PdfReadError")
+def _():
+    rejects(lambda: read_pdf(b""), (PdfReadError,))
+
+
+na("pdf.read_pdf", "null", "code-only input: bytes come from the renderer")
+
+
+@case("pdf.read_pdf", "min", "a truncated header / 1 byte: PdfReadError")
+def _():
+    rejects(lambda: read_pdf(b"%"), (PdfReadError,))
+    rejects(lambda: read_pdf(_sample_pdf()[:64]), (PdfReadError,))
+
+
+@case("pdf.read_pdf", "max", "a 60-page PDF: capped at MAX_PAGES, flagged, under 5 s")
+def _():
+    main = sample_main()
+    job = rd.find_section(main, "experience")["items"][0]
+    job["bullets"] = [{"uid": f"b{i}", "origin_id": None, "text": f"Bullet {i} " + "w " * 40}
+                      for i in range(3000)]
+    pdf = render_full(json.dumps(main)).pdf
+    doc = timed(lambda: read_pdf(pdf), 5)
+    check(len(doc.pages) <= MAX_PAGES and any(u.startswith("pages") for u in doc.unsupported),
+          f"{len(doc.pages)} pages, {doc.unsupported}")
+
+
+@case("ats.simparse.parse", "happy", "the sample's text: name, email, 2 jobs")
+def _():
+    text = "\n".join(e.text for e in ats.required_strings(view_model(sample_main()),
+                                                          sample_main()))
+    parsed = simparse.parse("ALEX EXAMPLE\nalex@example.com\nEXPERIENCE\n"
+                            "Engineer | Co Mar 2022 – Present\n• Did things\n"
+                            "Dev | Lab Sep 2018 – Feb 2022\n" + text)
+    check(parsed.name == "ALEX EXAMPLE" and parsed.email == "alex@example.com", f"{parsed}")
+    check(len(parsed.jobs) >= 2, f"{parsed.jobs}")
+
+
+@case("ats.simparse.parse", "zero", "empty text: an empty ParsedResume")
+def _():
+    parsed = simparse.parse("")
+    check(parsed.name is None and parsed.jobs == () and parsed.skills == (), f"{parsed}")
+
+
+na("ats.simparse.parse", "null", "code-only input: the text comes from the extractor")
+
+
+@case("ats.simparse.parse", "min", "1-char text, a lone dash, a lone date")
+def _():
+    for text in ("a", "-", "2020", "– Present"):
+        simparse.parse(text)
+
+
+@case("ats.simparse.parse", "max", "100k-char lines, 5000 date lines: under 5 s")
+def _():
+    text = LONG + "\n" + "\n".join(f"Job {i} Mar 2020 – Present" for i in range(5000))
+    parsed = timed(lambda: simparse.parse(text), 5)
+    check(len(parsed.jobs) <= 5000, f"{len(parsed.jobs)} jobs")
+
+
+@case("ats.check(settled)", "happy", "the sample, read back: no finding")
+def _():
+    rendered = render_full(json.dumps(sample_main()))
+    doc = read_pdf(rendered.pdf)
+    pages = tuple("\n".join("".join(r.text for r in line) for line in _lines(p.runs))
+                  for p in doc.pages)
+    inp = ats.CheckInput(rendered.main, rendered.view, ats.PdfFacts(pages), rendered.typst,
+                         doc=doc)
+    report = ats.check(inp, "settled")
+    check(not any(f.rule_id == ats.CHECKER_ERROR for f in report.findings),
+          f"{report.to_json()['findings'][:2]}")
+
+
+@case("ats.check(settled)", "zero", "no doc, empty main: the PDF rules skip")
+def _():
+    report = ats.check(_ats_input({}), "settled")
+    check(not any(f.rule_id == ats.CHECKER_ERROR for f in report.findings), "a rule crashed")
+
+
+@case("ats.check(settled)", "null", "every main field None: a report, no crash")
+def _():
+    main = sample_main()
+    for section in main["sections"]:
+        for node in [section.get("data") or {}, *(section.get("items") or [])]:
+            for key in list(node):
+                if key not in ("uid", "websites", "bullets"):
+                    node[key] = None
+    report = ats.check(_ats_input(main, ("x",)), "settled")
+    check(not any(f.rule_id == ats.CHECKER_ERROR for f in report.findings),
+          f"{[f.message for f in report.findings if f.rule_id == ats.CHECKER_ERROR]}")
+
+
+@case("ats.check(settled)", "min", "1-char strings, 1-char page")
+def _():
+    main = sample_main()
+    for section in main["sections"]:
+        for node in [section.get("data") or {}, *(section.get("items") or [])]:
+            for key, value in list(node.items()):
+                if isinstance(value, str) and key != "uid":
+                    node[key] = "1"
+    report = ats.check(_ats_input(main, ("a",)), "settled")
+    check(not any(f.rule_id == ats.CHECKER_ERROR for f in report.findings), "a rule crashed")
+
+
+@case("ats.check(settled)", "max", "1000 bullets, 50 pages of words: under 5 s")
+def _():
+    main = sample_main()
+    job = rd.find_section(main, "experience")["items"][0]
+    job["bullets"] = [{"uid": f"b{i}", "origin_id": None, "text": f"Bullet {i} " + "w" * 50}
+                      for i in range(1000)]
+    pages = tuple(LONG_WORDS for _ in range(50))
+    report = timed(lambda: ats.check(_ats_input(main, pages), "settled"), 5)
+    check(not any(f.rule_id == ats.CHECKER_ERROR for f in report.findings), "a rule crashed")
 
 
 # ── templates (1.1): layout options, files, template style ───────────────

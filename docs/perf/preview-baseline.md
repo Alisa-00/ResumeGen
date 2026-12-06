@@ -114,6 +114,55 @@ Waiting `CHECK_DELAY_MS` lets the preview load and paint first. The bar is
 dimmed when the next render starts, not on the keystroke, so `coalesce_wait`
 stays at 0.1–0.2 ms.
 
+**Extended checker tiers (2026-12-06,
+`docs/plans/ats-checker-extended.md`).** The per-render check (`fast`) gained
+three text rules and the compiler's section markers; two more tiers run off
+the keystroke path:
+
+- `settled`: `SETTLE_MS` (400 ms) after the fast report, if nothing changed:
+  `pdf/read.py` (pure Python) + the structure, geometry and simulated-parser
+  rules. It never dims the bar.
+- `deep`: on demand (Deep check): ~8 variant renders + rasters, ~190–255 ms on
+  the sample / typical fixture.
+
+Headless, 50 warm runs (p50 / p95 ms):
+
+| | typical | large |
+|---|---:|---:|
+| **`ats`** (fast, budget 20 / 30) | **5.8 / 6.0** | **14.7 / 15.3** |
+| `ats_read` (pdf/read.py) | 9.6 / 10.5 | 29.6 / 33.7 |
+| `ats_settled_rules` | 4.3 / 5.2 | 28.7 / 30.5 |
+| **`settled`** (budget 60 / 90) | **14.0 / 14.9** | **58.5 / 63.1** |
+
+Real `StepPreview`, 40 keystrokes at 8 chars/s: keypress → painted p95 14.2
+(typical) / 26.4 ms (large), max event-loop lag 6.0 / 12.2 ms. The settled
+tier ran once per run, after the last keystroke (typing at 8 chars/s never
+pauses for 400 ms). The reader holds the GIL in short slices (regex, zlib), so
+a keystroke during a settled check still renders; the lag numbers above
+include the run where it overlapped.
+
+Calibration corpus (`tests/test_ats_corpus.py --table`; fast + settled tiers,
+scope all; "found" lists only the extended rules):
+
+| case | expected | found (extended rules) | recall |
+|---|---|---|---|
+| default (5 layouts) | — | — | clean |
+| glued | word-boundaries | word-boundaries | 1/1 |
+| header-contact | header-footer | header-footer, parsed-contact | 1/1 |
+| hyphenated | hyphenation | hyphenation, parsed-jobs | 1/1 |
+| no-title | pdf-metadata | pdf-metadata | 1/1 |
+| placed-skills | section-order | overlap, section-order | 1/1 |
+| rotated | rotated-text | rotated-text | 1/1 |
+| sidebar | columns, reading-order, section-order | columns, section-order | 3/3 |
+| tiny-text | tiny-text | tiny-text | 1/1 |
+| white-text | hidden-text | hidden-text | 1/1 |
+| wrong-link | link-targets | link-targets | 1/1 |
+
+Precision gate: the built-in template on the sample, typical and large
+fixtures × date formats MMM YYYY / YYYY / MM/YYYY × 9 layout variants (81
+renders, deep tier on the default layout) gives no finding from any extended
+rule.
+
 The sections below are the original baseline and trial, kept for reference.
 
 ---

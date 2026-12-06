@@ -10,6 +10,9 @@ Run:  uv run python tests/test_preview_scheduling.py
     and it uses the newest state (latest wins, no queue)
   - the save is deferred until the preview settles, saves what was rendered
     (the resume_doc column), and is flushed immediately when the page is hidden
+  - the ATS report follows the preview; stale reports are dropped; the settled
+    tier refines the report later without dimming the bar; Deep check runs one
+    at a time and never applies to a changed state
 """
 
 from __future__ import annotations
@@ -260,6 +263,91 @@ def test_fast_typing_gives_one_final_report_for_latest_state() -> None:
         assert checked.count(final) == 1
         assert step.ats_bar.state() == "fail" and not step.ats_bar.is_checking()
         assert "contact-email" in step._report.rule_ids()
+    finally:
+        _close(step, db)
+
+
+# ── settled and deep tiers ────────────────────────────────────────────
+
+
+def _tier_ids(tier: str) -> set[str]:
+    from ats import RULES
+    return {r.id for r in RULES if r.tier == tier}
+
+
+def _record_refined(step: StepPreview) -> list[tuple[str, int, object]]:
+    events: list[tuple[str, int, object]] = []
+    loop = step.render_loop
+    loop.checked.connect(lambda token, r: events.append(("checked", token, r)))
+    loop.refined.connect(lambda token, r: events.append(("refined", token, r)))
+    loop.deep_running.connect(lambda running: events.append(("deep", int(running), None)))
+    return events
+
+
+def test_settled_report_follows_the_fast_one() -> None:
+    step, db = _new_step()
+    try:
+        events = _record_refined(step)
+        _editor(step).insertPlainText(" Quokka")
+        assert _spin(lambda: any(e[0] == "refined" for e in events), 15_000), events
+        token = step.render_loop.token
+        kinds = [(kind, t) for kind, t, _r in events]
+        assert kinds.index(("checked", token)) < kinds.index(("refined", token)), kinds
+        report = next(r for kind, t, r in events if kind == "refined" and t == token)
+        assert _tier_ids("settled") <= set(report.passed_rules) | report.rule_ids()
+        assert step._report is report, "the editor shows the merged report"
+        assert not step.ats_bar.is_checking(), "the settled tier never dims the bar"
+    finally:
+        _close(step, db)
+
+
+def test_change_before_settling_cancels_the_settled_tier() -> None:
+    step, db = _new_step()
+    try:
+        events = _record_refined(step)
+        editor = _editor(step)
+        editor.insertPlainText(" A")
+        assert _spin(lambda: any(e[0] == "checked" for e in events))
+        first = step.render_loop.token
+        editor.insertPlainText(" B")  # within SETTLE_MS of the fast report
+        assert _spin(lambda: any(e[0] == "refined" and e[1] != first for e in events), 15_000)
+        refined = [t for kind, t, _r in events if kind == "refined"]
+        assert first not in refined, f"a superseded state was refined: {events}"
+        assert refined[-1] == step.render_loop.token
+    finally:
+        _close(step, db)
+
+
+def test_deep_check_runs_once_and_merges() -> None:
+    step, db = _new_step()
+    try:
+        loop = step.render_loop
+        assert _spin(lambda: _settled(step) and loop._current is not None)
+        events = _record_refined(step)
+        assert loop.deep_check(), "deep check refused on a settled preview"
+        assert not loop.deep_check(), "a second deep check started while one runs"
+        assert not step.ats_bar.deep_button().isEnabled()
+        assert _spin(lambda: not loop.deep_checking(), 30_000), "deep check never finished"
+        deep = [r for kind, _t, r in events if kind == "refined"]
+        assert deep and _tier_ids("deep") <= set(deep[-1].passed_rules) | deep[-1].rule_ids()
+        assert ("deep", 1, None) in events and events[-1][0] in ("refined", "deep")
+        assert step.ats_bar.deep_button().isEnabled()
+    finally:
+        _close(step, db)
+
+
+def test_deep_check_survives_a_change_meanwhile() -> None:
+    step, db = _new_step()
+    try:
+        loop = step.render_loop
+        assert _spin(lambda: _settled(step) and loop._current is not None)
+        events = _record_refined(step)
+        assert loop.deep_check()
+        deep_token = loop._deep_token
+        _editor(step).insertPlainText(" Z")  # the deep result is for an old state now
+        assert _spin(lambda: not loop.deep_checking() and _settled(step), 30_000)
+        assert deep_token not in [t for kind, t, _r in events if kind == "refined"], events
+        assert step.ats_bar.deep_button().isEnabled()
     finally:
         _close(step, db)
 

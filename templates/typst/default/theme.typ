@@ -43,6 +43,10 @@
   }
 }
 
+// An invisible marker the ATS checker queries (pdf/typst_engine.py): where
+// each section starts. It has no size, so the PDF is unchanged.
+#let ats-mark(kind) = context [#metadata((kind: kind, pos: here().position()))<ats-section>]
+
 #let section(title, body) = block(width: 100%, below: 10pt, {
   if title != "" {
     block(

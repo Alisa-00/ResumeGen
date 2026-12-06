@@ -11,7 +11,7 @@ is imported lazily by check_rendered.
 from __future__ import annotations
 
 import json
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from datetime import date
 from typing import TYPE_CHECKING
 
@@ -31,6 +31,9 @@ class Rendered:
     typst: TypstFacts
     main: dict
     main_json: str = ""  # main as the UI thread serialized it
+    # Facts computed by one check tier and reused by the next (pdf/extract.py,
+    # pdf/read.py). Written and read by the check workers one after another.
+    cache: dict = field(default_factory=dict, compare=False, repr=False)
 
 
 def _empty_view() -> dict:
@@ -83,18 +86,47 @@ def render_main(main_json: str) -> bytes:
 
 
 def check_rendered(rendered: Rendered, scope: str = "all",
-                   today: date | None = None) -> Report:
-    """The ATS check of a rendered resume (``scope`` "template": template
-    rules only). Reads the PDF's text with QtPdf; call on the worker thread."""
+                   today: date | None = None, tier: str = "fast") -> Report:
+    """The ATS check of a rendered resume for one tier (``scope`` "template":
+    template rules only). Reads the PDF with QtPdf (and, from the settled tier
+    on, with pdf/read.py); call on a worker thread."""
     import ats
-    from pdf.extract import pdf_facts
 
     inp = ats.CheckInput(
         main=rendered.main,
         view=rendered.view,
-        pdf=pdf_facts(rendered.pdf),
+        pdf=_pdf_facts(rendered),
         typst=rendered.typst,
         scope=scope,  # type: ignore[arg-type]
         today=today or date.today(),
+        doc=_pdf_doc(rendered) if tier != "fast" else None,
+        deep=_deep_facts(rendered) if tier == "deep" else None,
     )
-    return ats.check(inp)
+    return ats.check(inp, tier)  # type: ignore[arg-type]
+
+
+def _pdf_facts(rendered: Rendered):
+    if "pdf" not in rendered.cache:
+        from pdf.extract import pdf_facts
+
+        rendered.cache["pdf"] = pdf_facts(rendered.pdf)
+    return rendered.cache["pdf"]
+
+
+def _pdf_doc(rendered: Rendered):
+    """The PDF as pdf/read.py reads it, or None when it can't."""
+    if "doc" not in rendered.cache:
+        from pdf.read import PdfReadError, read_pdf
+
+        with trace.span("ats_read"):
+            try:
+                rendered.cache["doc"] = read_pdf(rendered.pdf)
+            except PdfReadError:
+                rendered.cache["doc"] = None
+    return rendered.cache["doc"]
+
+
+def _deep_facts(rendered: Rendered):
+    from resume.fixtures import deep_facts
+
+    return deep_facts(rendered, _pdf_doc(rendered))

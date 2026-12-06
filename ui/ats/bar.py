@@ -25,6 +25,7 @@ COLORS = {
 }
 DIMMED = 0.55  # opacity of the previous result while a new one is computed
 UNKNOWN_TEXT = "Not checked: preview failed"
+DEEP_TEXT = "Deep check"
 
 
 def summary(report: Report) -> tuple[str, str]:
@@ -43,6 +44,7 @@ def summary(report: Report) -> tuple[str, str]:
 
 class AtsBar(QFrame):
     toggled = Signal(bool)  # Details shown / hidden
+    deep_requested = Signal()  # the user asked for the deep tier (ui/render_loop.py)
 
     def __init__(self, parent=None):
         super().__init__(parent)
@@ -70,6 +72,19 @@ class AtsBar(QFrame):
             "QPushButton:hover { color: #74c7ec; }"
         )
         self._details.toggled.connect(self._on_toggled)
+        self._deep = QPushButton(DEEP_TEXT)
+        self._deep.setFlat(True)
+        self._deep.setToolTip("Also render the template with stress-test variants and check "
+                              "the rendered pages (takes a moment). Results last until the "
+                              "next change.")
+        self._deep.setStyleSheet(
+            "QPushButton { color: #a6adc8; font-size: 18px; padding: 0 8px; border: none;"
+            " background: transparent; min-height: 0; }"
+            "QPushButton:hover { color: #cdd6f4; }"
+            "QPushButton:disabled { color: #6c7086; }"
+        )
+        self._deep.clicked.connect(self.deep_requested.emit)
+        layout.addWidget(self._deep)
         layout.addWidget(self._details)
         self._on_toggled(False, notify=False)
 
@@ -103,6 +118,13 @@ class AtsBar(QFrame):
 
     def is_checking(self) -> bool:
         return self._effect.opacity() < 1.0
+
+    def set_deep_running(self, running: bool) -> None:
+        self._deep.setEnabled(not running)
+        self._deep.setText("Deep check running…" if running else DEEP_TEXT)
+
+    def deep_button(self) -> QPushButton:
+        return self._deep
 
     def set_details_open(self, show: bool) -> None:
         self._details.setChecked(show)

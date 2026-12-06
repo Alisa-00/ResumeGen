@@ -23,20 +23,20 @@
 #show heading: set text(size: st.font_size * 1pt, weight: "bold")
 #show heading: it => block(above: 0pt, below: 0pt, it.body)
 
-#if enabled("contact") { contact-block(data.contact) }
+#if enabled("contact") { ats-mark("contact"); contact-block(data.contact) }
 
 #for key in data.section_order {
   if key == "summary" and enabled("summary") and data.summary != "" {
-    summary(data.summary)
+    ats-mark(key); summary(data.summary)
   } else if key == "experience" and enabled("experience") and data.experiences.len() > 0 {
-    experience(data.experiences)
+    ats-mark(key); experience(data.experiences)
   } else if key == "education" and enabled("education") and data.education.len() > 0 {
-    education(data.education)
+    ats-mark(key); education(data.education)
   } else if key == "languages" and enabled("languages") and data.languages.len() > 0 {
-    languages(data.languages)
+    ats-mark(key); languages(data.languages)
   } else if key == "projects" and enabled("projects") and data.projects.len() > 0 {
-    projects(data.projects)
+    ats-mark(key); projects(data.projects)
   } else if key == "keywords" and enabled("keywords") and data.keywords.len() > 0 {
-    skills(data.keywords)
+    ats-mark(key); skills(data.keywords)
   }
 }

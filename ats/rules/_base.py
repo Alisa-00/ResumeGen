@@ -12,7 +12,7 @@ from collections.abc import Callable, Iterable
 from dataclasses import dataclass
 
 from ats.facts import CheckInput
-from ats.model import Finding, Location, Scope, Severity
+from ats.model import Finding, Location, Scope, Severity, Tier
 
 
 @dataclass(frozen=True)
@@ -33,6 +33,7 @@ class Rule:
     severity: Severity  # default severity of its findings
     title: str  # what it checks, for the "Passed checks" list
     check: Callable[[CheckInput], Iterable[Issue]]
+    tier: Tier = "fast"  # when it runs (see ats/__init__.py)
 
     def finding(self, issue: Issue) -> Finding:
         return Finding(
@@ -46,12 +47,12 @@ class Rule:
         )
 
 
-def rule(rule_id: str, scope: Scope, severity: Severity, title: str
+def rule(rule_id: str, scope: Scope, severity: Severity, title: str, tier: Tier = "fast"
          ) -> Callable[[Callable[[CheckInput], Iterable[Issue]]], Rule]:
     """Decorator: turn a check function into a Rule."""
 
     def make(fn: Callable[[CheckInput], Iterable[Issue]]) -> Rule:
-        return Rule(rule_id, scope, severity, title, fn)
+        return Rule(rule_id, scope, severity, title, fn, tier)
 
     return make
 

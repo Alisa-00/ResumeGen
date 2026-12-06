@@ -1,0 +1,3 @@
+{"about": "The email is linked to another address.",
+ "patch": {"sections.typ": [["weblink(\"mailto:\" + c.email, c.email)", "weblink(\"mailto:recruiting@other.example\", c.email)"]]},
+ "expect": ["link-targets"]}

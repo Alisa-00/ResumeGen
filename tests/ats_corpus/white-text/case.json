@@ -1,0 +1,3 @@
+{"about": "Keywords printed in white on the white page (keyword stuffing).",
+ "patch": {"main.typ": [["#for key in data.section_order {", "#text(fill: white)[kubernetes terraform kafka python golang rust]\n#for key in data.section_order {"]]},
+ "expect": ["hidden-text"]}

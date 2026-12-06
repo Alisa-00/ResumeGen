@@ -1,0 +1,3 @@
+{"about": "A rotated label beside the page content.",
+ "patch": {"main.typ": [["#for key in data.section_order {", "#rotate(90deg)[Curriculum]\n#for key in data.section_order {"]]},
+ "expect": ["rotated-text"]}
