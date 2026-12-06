@@ -24,9 +24,12 @@ import re
 import zlib
 from dataclasses import dataclass, field
 
+from ats.cancel import checkpoint
+
 MAX_PAGES = 50
 MAX_CONTENT_BYTES = 2 * 1024 * 1024  # inflated content per page
 MAX_FORM_DEPTH = 8
+CHECKPOINT_OPS = 255  # cancellation is checked every 256 content operators
 MAX_STRUCT_NODES = 20_000
 
 
@@ -809,7 +812,9 @@ class _Interpreter:
         font_res = f.rdict(resources.get("Font"))
         cs_res = f.rdict(resources.get("ColorSpace"))
         xobjects = f.rdict(resources.get("XObject"))
-        for ops, op in _content_tokens(data):
+        for count, (ops, op) in enumerate(_content_tokens(data)):
+            if count & CHECKPOINT_OPS == 0:
+                checkpoint()  # a cancelled deep-tier check stops here (ats/cancel.py)
             if op == b"q":
                 stack.append(_GState(**gs.__dict__))
             elif op == b"Q":

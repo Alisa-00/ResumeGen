@@ -12,8 +12,11 @@ variants of the resume, and look at the rendered pages.
     must still be found), is a robustness problem of the template.
   - Rasters: pdf/raster.py on the rendered resume.
 
-Runs on a check worker, on demand only (the bar's Deep check): it renders and
-checks about eight PDFs. No database, no network.
+Runs on a check worker after the settled tier, once typing has paused
+(ui/render_loop.py): it renders and checks about eight PDFs (~0.2 s for a
+one-page resume, ~0.7 s for a four-page one; ui/render_loop.py runs it only
+up to DEEP_MAX_PAGES). ``stale`` is polled at ats/cancel.py checkpoints, so
+an edit stops it within a few milliseconds. No database, no network.
 """
 
 from __future__ import annotations
@@ -23,7 +26,11 @@ import json
 from collections.abc import Callable
 from dataclasses import dataclass
 
+from ats.cancel import Cancelled, cancel_when, checkpoint
 from ats.headings import REQUIRED_HEADINGS
+
+
+StaleCheck = Cancelled  # the resume changed while the deep tier ran
 
 
 @dataclass(frozen=True)
@@ -149,6 +156,7 @@ def _template_findings(rendered) -> dict[str, str]:
 
     out: dict[str, str] = {}
     for tier in ("fast", "settled"):
+        checkpoint()
         for finding in check_rendered(rendered, "template", tier=tier).findings:
             out.setdefault(finding.rule_id, finding.title)
     return out
@@ -184,21 +192,34 @@ def run_variant(variant: Variant, main: dict, baseline: dict[str, str]) -> Varia
     variant.build(changed)
     try:
         rendered = render_full(json.dumps(changed))
+        checkpoint()
         found = _template_findings(rendered)
         broken = _relation(variant.relation, rendered)
+    except Cancelled:
+        raise
     except Exception as e:  # noqa: BLE001 - a variant that fails is reported, never raised
         return VariantResult(variant.name, variant.title, (), error=f"{type(e).__name__}: {e}")
     new = tuple((rule_id, title) for rule_id, title in found.items() if rule_id not in baseline)
     return VariantResult(variant.name, variant.title, new, broken)
 
 
-def deep_facts(rendered, doc) -> DeepFacts:
-    """Variants of ``rendered``'s resume, and rasters of its pages."""
-    baseline = _template_findings(rendered)
-    results = tuple(run_variant(v, rendered.main, baseline) for v in VARIANTS)
-    rasters: tuple = ()
-    if doc is not None:
-        from pdf.raster import raster_pages
+def deep_facts(rendered, doc, stale: Callable[[], bool] | None = None) -> DeepFacts:
+    """Variants of ``rendered``'s resume, and rasters of its pages. Raises
+    StaleCheck (ats.cancel.Cancelled) within milliseconds once ``stale()`` is
+    True: ats/cancel.py checkpoints run between renders, rules, raster pages
+    and every few hundred PDF operators."""
+    with cancel_when(stale):
+        checkpoint()
+        baseline = _template_findings(rendered)
+        results = []
+        for variant in VARIANTS:
+            checkpoint()
+            results.append(run_variant(variant, rendered.main, baseline))
+        checkpoint()
+        rasters: tuple = ()
+        if doc is not None:
+            from pdf.raster import raster_pages
 
-        rasters = raster_pages(rendered.pdf, doc)
-    return DeepFacts(results, rasters)
+            rasters = raster_pages(rendered.pdf, doc)
+            checkpoint()
+    return DeepFacts(tuple(results), rasters)

@@ -360,7 +360,7 @@ QT_QPA_PLATFORM=offscreen uv run python tools/bench_preview.py --typing --interv
 | Bar / panel / Show; template picker; reopen; Refresh tracks the pick | `test_entry_points.py::test_ats_*`, `::test_template_picker*` |
 | Template editor: layout, source, errors, package import, save, prompts | `test_template_editor.py` |
 | No network | `test_ats.py` (AST import scan, sockets patched), `test_ats_pdf.py`, `test_template_editor.py` |
-| Settled tier after the fast report, no dimming; Deep check one at a time, never applied to a changed state | `test_preview_scheduling.py::test_settled_*`, `::test_change_before_settling_*`, `::test_deep_check_*` |
+| Settled then deep tier after the fast report, no dimming; an edit stops the deep tier within ms; long resumes skip it | `test_preview_scheduling.py::test_settled_*`, `::test_change_before_settling_*`, `::test_deep_tier_*`, `::test_edit_stops_the_deep_tier`, `::test_long_resumes_skip_the_deep_tier`; `test_ats.py::test_cancellation`, `::test_deep_facts_stop_soon_when_stale`; `tools/bench_preview.py --typing --pause 470` |
 | Extended rules: each found, none on the built-in template | `test_ats.py` (per rule), `test_ats_corpus.py` (crafted templates, 5 layouts of the default) |
 | PDF reader on Typst output and damaged input | `test_pdf_reader.py`, `test_matrix.py` (`pdf.read_pdf`, `ats.simparse.parse`, `ats.check(settled)`) |
 | Settled tier budget | `tools/bench_preview.py` (`settled` stage: 60 / 90 ms) |
@@ -399,9 +399,10 @@ QT_QPA_PLATFORM=offscreen uv run python tools/bench_preview.py --typing --interv
    the pause the bar is amber with `hidden-text`.
 10. **Sidebar:** step 4's grid also gives `columns` and `section-order`
     after the pause.
-11. **Deep check:** click Deep check on the built-in template. The button is
-    disabled for a fraction of a second, then re-enabled; no new findings.
-    Edit the resume while a deep check runs: its result is not shown.
+11. **Deep tier:** stop typing on the built-in template: about 0.2 s after
+    the settled findings, the deep tier adds nothing. Type again right after
+    a pause: typing stays smooth. On a resume of 3+ pages the deep tier
+    doesn't run (no `template-robustness` / `text-as-graphics` checks).
 
 #### Results
 - Not run yet.

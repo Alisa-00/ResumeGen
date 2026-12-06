@@ -5,8 +5,8 @@ is not explained by text, filled shapes, strokes or images. Ink that nothing
 explains is likely text drawn as outlines or pictures, which an ATS can't read.
 
 Renders with QtPdf (PDFium) at RASTER_DPI on the calling (worker) thread and
-reads the grayscale pixels in pure Python, so it is only run on demand (the
-Deep check). The boxes come from pdf/read.py.
+reads the grayscale pixels in pure Python, so it runs only in the deep tier,
+once typing has paused. The boxes come from pdf/read.py.
 """
 
 from __future__ import annotations
@@ -15,6 +15,7 @@ from PySide6.QtCore import QBuffer, QByteArray, QIODevice, QSize
 from PySide6.QtGui import QImage, QPainter
 from PySide6.QtPdf import QPdfDocument
 
+from ats.cancel import checkpoint
 from ats.facts import PageRaster
 
 RASTER_DPI = 36
@@ -31,7 +32,8 @@ def _boxes(page) -> list[tuple[float, float, float, float]]:
 
 
 def raster_pages(pdf: bytes, doc) -> tuple[PageRaster, ...]:
-    """One PageRaster per page of ``doc`` (pdf/read.py's PdfDoc)."""
+    """One PageRaster per page of ``doc`` (pdf/read.py's PdfDoc). Raises
+    ats.cancel.Cancelled between pages when the deep tier is cancelled."""
     buffer = QBuffer()
     buffer.setData(QByteArray(pdf))
     buffer.open(QIODevice.OpenModeFlag.ReadOnly)
@@ -42,6 +44,7 @@ def raster_pages(pdf: bytes, doc) -> tuple[PageRaster, ...]:
         if document.status() != QPdfDocument.Status.Ready:
             return ()
         for page in doc.pages[: document.pageCount()]:
+            checkpoint()
             out.append(_page_raster(document, page))
     finally:
         document.close()
@@ -72,6 +75,8 @@ def _page_raster(document: QPdfDocument, page) -> PageRaster:
     xs: list[int] = []
     ys: list[int] = []
     for y in range(height):
+        if y % 16 == 0:
+            checkpoint()  # the pixel loop is the deep tier's longest stretch
         row = pixels[y * stride:y * stride + width]
         for x, value in enumerate(row):
             if value < INK_LEVEL:

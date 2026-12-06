@@ -397,9 +397,12 @@ from the text above:
   Only `text-as-graphics`; `ink-contrast` was dropped (the reader's colours +
   `PageInfo.background()` give `hidden-text` without pixels).
 - **Deep tier:** eight variants (long-titles, many-pages, accents, minimal,
-  long-urls, extra-bullet, swap-sections, synonym-heading); ~190–255 ms.
-  A deep task that is skipped (the state changed before it started) still
-  reports back, so the button never stays disabled.
+  long-urls, extra-bullet, swap-sections, synonym-heading). No Deep check
+  button (user decision): it runs automatically right after the settled
+  tier, for resumes of up to 2 pages (`ui/render_loop.py:DEEP_MAX_PAGES`;
+  the app targets 1-page resumes), ~0.2 s. An edit cancels it within ~5 ms
+  (`ats/cancel.py` checkpoints). On 4 pages its QtPdf calls stalled the UI
+  ~30 ms, so longer resumes skip it (`docs/perf/preview-baseline.md`).
 - **Corpus:** `case.json` = `about`, `expect`, optional `patch`
   (`{file: [[old, new]]}` on the built-in files), `absent: "extended"` and
   `layouts` (the default case). Cases: sidebar, header-contact, white-text,

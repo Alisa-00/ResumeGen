@@ -11,6 +11,7 @@ is imported lazily by check_rendered.
 from __future__ import annotations
 
 import json
+from collections.abc import Callable
 from dataclasses import dataclass, field
 from datetime import date
 from typing import TYPE_CHECKING
@@ -86,10 +87,13 @@ def render_main(main_json: str) -> bytes:
 
 
 def check_rendered(rendered: Rendered, scope: str = "all",
-                   today: date | None = None, tier: str = "fast") -> Report:
+                   today: date | None = None, tier: str = "fast",
+                   stale: Callable[[], bool] | None = None) -> Report:
     """The ATS check of a rendered resume for one tier (``scope`` "template":
     template rules only). Reads the PDF with QtPdf (and, from the settled tier
-    on, with pdf/read.py); call on a worker thread."""
+    on, with pdf/read.py); call on a worker thread. The deep tier polls
+    ``stale`` at ats/cancel.py checkpoints and raises StaleCheck
+    (ats.cancel.Cancelled) within milliseconds once it returns True."""
     import ats
 
     inp = ats.CheckInput(
@@ -100,9 +104,16 @@ def check_rendered(rendered: Rendered, scope: str = "all",
         scope=scope,  # type: ignore[arg-type]
         today=today or date.today(),
         doc=_pdf_doc(rendered) if tier != "fast" else None,
-        deep=_deep_facts(rendered) if tier == "deep" else None,
+        deep=_deep_facts(rendered, stale) if tier == "deep" else None,
     )
     return ats.check(inp, tier)  # type: ignore[arg-type]
+
+
+def checked_page_count(rendered: Rendered) -> int | None:
+    """Pages of ``rendered`` as its check read them (None: not checked yet).
+    Never extracts: safe on the UI thread."""
+    facts = rendered.cache.get("pdf")
+    return len(facts.pages) if facts is not None else None
 
 
 def _pdf_facts(rendered: Rendered):
@@ -126,7 +137,7 @@ def _pdf_doc(rendered: Rendered):
     return rendered.cache["doc"]
 
 
-def _deep_facts(rendered: Rendered):
+def _deep_facts(rendered: Rendered, stale: Callable[[], bool] | None):
     from resume.fixtures import deep_facts
 
-    return deep_facts(rendered, _pdf_doc(rendered))
+    return deep_facts(rendered, _pdf_doc(rendered), stale)

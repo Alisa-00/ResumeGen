@@ -67,7 +67,6 @@ class TemplateEditor(QWidget):
         self.render_loop.failed.connect(self._on_failed)
         self.render_loop.checked.connect(self._on_checked)
         self.render_loop.refined.connect(self._on_checked)
-        self.render_loop.deep_running.connect(self._on_deep_running)
 
         self.layout_form = LayoutForm()
         self.layout_form.changed.connect(self._on_change)
@@ -83,7 +82,6 @@ class TemplateEditor(QWidget):
         self.ats_bar, self.ats_panel = self._frame.bar, self._frame.panel
         self.preview = self._frame.preview
         self.ats_panel.show_requested.connect(self.show_location)
-        self.ats_bar.deep_requested.connect(self.deep_check)
         root.addWidget(self._frame)
 
     def _build_header(self) -> QWidget:
@@ -239,14 +237,6 @@ class TemplateEditor(QWidget):
         self._report = report
         self.ats_bar.set_report(report, checking=self.render_loop.checking())
         self.ats_panel.set_report(report, self._tpl.get("name") or "")
-
-    def deep_check(self) -> None:
-        """The bar's Deep check: the deep tier on the current preview."""
-        if not self.render_loop.deep_check():
-            self.status_lbl.setText("Deep check: wait for the preview to update first")
-
-    def _on_deep_running(self, running: bool) -> None:
-        self.ats_bar.set_deep_running(running)
 
     # ── Show ──────────────────────────────────────────────────────────
 

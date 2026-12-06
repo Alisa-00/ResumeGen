@@ -748,6 +748,42 @@ def test_template_robustness() -> None:
     expect(make(deep=failed), "template-robustness", "warn", text="doesn't render")
 
 
+def test_cancellation() -> None:
+    from ats.cancel import Cancelled, cancel_when, checkpoint
+
+    checkpoint()  # outside cancel_when: nothing
+    with cancel_when(lambda: False):
+        checkpoint()
+        with cancel_when(lambda: True):
+            try:
+                ats.check(make(), "settled")
+            except Cancelled:
+                pass
+            else:
+                raise AssertionError("a cancelled check ran to the end")
+        checkpoint()  # the outer state is restored
+    assert ats.check(make()).passed, "cancellation leaked out of cancel_when"
+
+
+def test_deep_facts_stop_soon_when_stale() -> None:
+    import time
+
+    from resume.fixtures import StaleCheck, deep_facts
+    from resume.render import _pdf_doc, check_rendered
+
+    rendered = render_full(json.dumps(sample_main()))
+    check_rendered(rendered)  # as in the editor: the fast and settled tiers ran
+    check_rendered(rendered, tier="settled")
+    start = time.perf_counter()
+    try:
+        deep_facts(rendered, _pdf_doc(rendered), lambda: time.perf_counter() - start > 0.03)
+    except StaleCheck:
+        late = (time.perf_counter() - start - 0.03) * 1000
+        assert late < 20, f"stopped {late:.0f} ms after going stale"
+    else:
+        raise AssertionError("deep_facts ignored stale()")
+
+
 def test_text_as_graphics() -> None:
     clean = DeepFacts((), (PageRaster(0, 5000, 0, None),))
     assert not findings(make(deep=clean), "text-as-graphics")

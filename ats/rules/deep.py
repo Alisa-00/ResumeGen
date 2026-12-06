@@ -1,8 +1,8 @@
 """
 ats/rules/deep.py
 Deep-tier rules (CheckInput.deep, resume/fixtures.py): how the template copes
-with variants of the resume, and what the rendered pages show. Run on demand
-only (the bar's Deep check). Scope ``template``.
+with variants of the resume, and what the rendered pages show. Run after the
+settled tier once typing pauses (ui/render_loop.py). Scope ``template``.
 """
 
 from __future__ import annotations

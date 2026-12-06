@@ -122,8 +122,31 @@ the keystroke path:
 - `settled`: `SETTLE_MS` (400 ms) after the fast report, if nothing changed:
   `pdf/read.py` (pure Python) + the structure, geometry and simulated-parser
   rules. It never dims the bar.
-- `deep`: on demand (Deep check): ~8 variant renders + rasters, ~190–255 ms on
-  the sample / typical fixture.
+- `deep`: right after the settled tier, if nothing changed: ~8 variant
+  renders + rasters, ~160–270 ms on the sample / typical fixture, ~660–800 ms
+  on the large (4-page) one. An edit stops it at the next render, check or
+  raster page.
+
+The deep tier runs automatically (no button) for resumes of up to
+`DEEP_MAX_PAGES` (2) pages. Max event-loop lag, `--typing`, 40 keys
+("pause" = `--pause MS`, a pause after every 10 keys, so keys land while the
+later tiers run):
+
+| | typical (1 page) | large (4 pages) |
+|---|---:|---:|
+| deep tier off | 5.3–6.4 | 7.2–7.8 |
+| deep, stopped only between variants: no pause / pause 470 ms | 10.5 / 42–57 | 31–32 / 33–38 |
+| deep, `ats/cancel.py` checkpoints: no pause / pause 470–600 ms | 8.8 / 7.5–10.4 | (skipped) 7.5 / 10.3–10.6 |
+| large with the page limit lifted, checkpoints on | | 32–44 (FAIL) |
+
+Two causes. (1) Typing resumed into the deep tier: the worker's pure-Python
+work (a variant's `read_pdf`, ~25 ms, and its settled rules, ~30 ms) ran on
+after the edit and competed for the GIL with the UI and the keystroke's render
+(its Typst compile went from 6 to 31 ms). Fixed by `ats/cancel.py`: the
+worst gap between checkpoints is now ~5 ms. (2) On 4 pages, even with no
+typing, the QtPdf calls (variant text extraction, page rasters) hold the GIL
+and PDFium's global lock, which the preview also uses (variants only: ~31 ms,
+rasters only: ~49 ms). Not cancellable, hence the page limit.
 
 Headless, 50 warm runs (p50 / p95 ms):
 

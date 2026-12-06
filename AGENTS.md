@@ -231,6 +231,7 @@ resumegen/
 │   ├── truth.py         # Truth: what the resume says (name, jobs, dates, skills), from view + main
 │   ├── simparse.py      # a basic ATS parser simulated on the extracted text → ParsedResume
 │   ├── parsed.py        # ParsedResume, compare(parsed, truth) -> Comparison (field-level)
+│   ├── cancel.py        # cancel_when(stale) / checkpoint(): stops the deep tier on an edit
 │   └── rules/           # RULES registry: parse, template, content (fast); structure,
 │                        #   geometry, simulated (settled); deep; _pdf (PdfDoc helpers)
 ├── ui/
@@ -406,9 +407,17 @@ show a verdict bar (pass / warn / fail) and, under Details, the findings with
     `pdf/read.py:read_pdf()` (positions, colours, fonts, links, tags) + the
     structure, geometry and simulated-parser rules. Emits
     `refined(token, fast.merge(settled))`; never dims the bar.
-  - `deep`: on demand only (the bar's "Deep check", one at a time):
-    `resume/fixtures.py:deep_facts()` renders ~8 variants of the resume and
-    rasters the pages (`pdf/raster.py`). Also merged via `refined`.
+  - `deep`: right after the settled report, if still nothing changed and the
+    resume has at most `DEEP_MAX_PAGES` (2) pages: `resume/fixtures.py:
+    deep_facts()` renders ~8 variants of the resume and rasters the pages
+    (`pdf/raster.py`), ~0.2 s. Emits `refined(token, fast + settled + deep)`.
+    An edit cancels it within ~5 ms: `ats/cancel.py` checkpoints (between
+    rules in `ats.check`, every 256 content operators in `pdf/read.py`, between
+    renders and every 16 raster rows) raise `Cancelled` inside
+    `cancel_when(stale)`; elsewhere they are no-ops. Longer resumes skip it:
+    its QtPdf calls hold the GIL and PDFium's lock (not cancellable), and on 4
+    pages the UI stalled ~30 ms. A new long-running step in the deep tier
+    needs checkpoints too (keep gaps < 5 ms).
   Reports for stale states are never computed or are dropped. Download never
   consults them. `check_rendered` caches the page text and the `PdfDoc` on the
   `Rendered` (`Rendered.cache`), so later tiers don't extract again.

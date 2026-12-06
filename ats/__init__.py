@@ -14,8 +14,9 @@ Rules run in tiers (Rule.tier), each with the facts it needs:
     CheckInput.doc, the PDF read by pdf/read.py (fonts, runs, positions,
     colours, links, tags) for the structure, geometry and simulated-parser
     rules.
-  - deep: on demand (the bar's Deep check), adds CheckInput.deep: renders of
-    fixture variants (resume/fixtures.py) and page rasters.
+  - deep: right after the settled tier, while nothing changes, adds
+    CheckInput.deep: renders of fixture variants (resume/fixtures.py) and
+    page rasters.
 Qt-free, no I/O, no network: rules see only CheckInput.
 
 Constraints for a future online checker (nothing of it is built yet):
@@ -33,6 +34,7 @@ Constraints for a future online checker (nothing of it is built yet):
 
 from __future__ import annotations
 
+from ats.cancel import Cancelled, checkpoint
 from ats.facts import CheckInput, Expected, PdfFacts, TypstFacts, normalize, required_strings
 from ats.model import Finding, Location, Report, Scope, Severity, Tier
 from ats.rules import RULES, Rule
@@ -58,8 +60,11 @@ def check(inp: CheckInput, tier: Tier = "fast") -> Report:
         findings: list[tuple[int, Finding]] = []
         passed: list[str] = []
         for order, rule in enumerate(_rules_for(inp.scope, tier)):
+            checkpoint()  # a cancelled (deep-tier) check stops between rules
             try:
                 found = [rule.finding(issue) for issue in rule.check(inp)]
+            except Cancelled:
+                raise
             except Exception as e:  # noqa: BLE001 - isolate any rule bug
                 found = [Finding(
                     rule_id=CHECKER_ERROR, severity="fail", scope=rule.scope,
