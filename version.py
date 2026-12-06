@@ -11,7 +11,7 @@ from __future__ import annotations
 
 # (major, minor) — bump minor for backward-compatible schema additions,
 # bump major for changes that are NOT safe to share with older clients.
-APP_VERSION: tuple[int, int] = (0, 1)
+APP_VERSION: tuple[int, int] = (1, 0)
 
 # user_version is a single signed 32-bit int in SQLite. We pack major/minor as
 # major * 1000 + minor, which leaves plenty of headroom for both fields.

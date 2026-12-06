@@ -4,25 +4,29 @@ Two-step application wizard.
 Step 1: job details form.
 Step 2: live resume editor + PDF preview.
 
-The application is auto-saved to the DB when entering step 2.
+All three entry points end in the same StepPreview(db, db_path, job_data, id):
+  new    step 1 -> Next -> build the resume document -> create_application
+  open   straight to step 2; the editor loads the saved document
+  clone  step 1 (prefilled) -> Next -> clone_application copies the document
 The back button on step 2 closes the wizard entirely (goes to Applications view).
 """
 
 from __future__ import annotations
-import json
-from datetime import date
+
 from pathlib import Path
 
 from PySide6.QtCore import Signal
-from PySide6.QtWidgets import QWidget, QStackedWidget, QVBoxLayout
+from PySide6.QtWidgets import QStackedWidget, QVBoxLayout, QWidget
 
 from db.database import Database
+from resume import doc as resume_doc
 from ui.wizard.step_details import StepDetails
 from ui.wizard.step_preview import StepPreview
 
 
 class WizardWidget(QWidget):
     closed = Signal()
+    library_changed = Signal()
 
     def __init__(
         self,
@@ -43,72 +47,80 @@ class WizardWidget(QWidget):
         self.layout().setContentsMargins(0, 0, 0, 0)
 
         existing = db.get_application(application_id) if application_id else None
+        if existing:
+            # Reopening goes straight to step 2, which reads only the saved
+            # document: no step-1 form (it would load profiles and keywords).
+            self._step1 = None
+            self._stack.addWidget(QWidget())
+            self._build_step2(self._job_data(existing))
+            self._stack.setCurrentIndex(1)
+            return
 
         clone_source = db.get_application(clone_from) if clone_from else None
-        self._step1 = StepDetails(db, existing, clone_source=clone_source)
+        self._step1 = StepDetails(db, clone_source=clone_source)
         self._step1.next_requested.connect(self._on_next)
         self._stack.addWidget(self._step1)
 
-        # if reopening an existing application go straight to step 2
-        if existing:
-            job_data = {
-                "company_name": existing["company_name"],
-                "position_name": existing["position_name"],
-                "profile_id": existing["profile_id"],
-                "status_id": existing["status_id"],
-                "date_applied": existing.get("date_applied", ""),
-                "extra_kw_ids": json.loads(existing.get("extra_keywords", "[]")),
-                "job_posting_url": existing.get("job_posting_url", ""),
-            }
-            self._build_step2(job_data)
-            self._stack.setCurrentIndex(1)
+    @staticmethod
+    def _job_data(app: dict) -> dict:
+        return {
+            "company_name": app["company_name"],
+            "position_name": app["position_name"],
+            "profile_id": app["profile_id"],
+            "status_id": app["status_id"],
+            "date_applied": app.get("date_applied", ""),
+            "job_posting_url": app.get("job_posting_url", ""),
+        }
 
     # ------------------------------------------------------------------
 
     def _on_next(self, job_data: dict):
-        """Called from step 1. Auto-saves the application, then shows step 2."""
+        """Called from step 1. Creates (or clones) the application, then shows step 2."""
         statuses = {s["status"]: s["id"] for s in self.db.get_statuses()}
         status_id = statuses.get("to-apply", 1)
-
-        # Extract referrals before saving (they're not stored in job_application table)
         referrals = job_data.pop("referrals", [])
-
-        if self._clone_from and self.application_id is None:
-            self.application_id = self.db.clone_application(
-                source_id=self._clone_from,
-                company_name=job_data["company_name"],
-                position_name=job_data["position_name"],
-                profile_id=job_data["profile_id"],
-                keyword_ids_json=json.dumps(job_data.get("extra_kw_ids", [])),
-                job_posting_url=job_data.get("job_posting_url", ""),
-                status_id=status_id,
-            )
-        else:
-            self.application_id = self.db.upsert_application(
-                profile_id=job_data["profile_id"],
-                status_id=status_id,
-                position_name=job_data["position_name"],
-                company_name=job_data["company_name"],
-                date_applied=job_data.get("date_applied"),
-                extra_keywords=json.dumps(job_data.get("extra_kw_ids", [])),
-                job_posting_url=job_data.get("job_posting_url", ""),
-                id=self.application_id,
-            )
         job_data["status_id"] = status_id
 
-        # Save referrals now that we have the application_id
-        for ref in referrals:
-            self.db.add_application_referral(
-                application_id=self.application_id,
-                name=ref["name"],
-                email=ref.get("email"),
-                phone=ref.get("phone"),
-                linkedin_url=ref.get("linkedin_url"),
-                description=ref.get("description"),
+        if self._clone_from:
+            self.application_id = self._clone(job_data, referrals)
+        else:
+            doc = resume_doc.build(
+                self.db, job_data["profile_id"], job_data.get("extra_kw_ids", [])
             )
-
+            self.application_id = self.db.create_application(
+                profile_id=job_data["profile_id"],
+                status_id=status_id,
+                position_name=job_data["position_name"],
+                company_name=job_data["company_name"],
+                resume_doc=resume_doc.dumps(doc),
+                date_applied=job_data.get("date_applied"),
+                job_posting_url=job_data.get("job_posting_url", ""),
+                referrals=referrals,
+            )
         self._build_step2(job_data)
         self._stack.setCurrentIndex(1)
+
+    def _clone(self, job_data: dict, referrals: list[dict]) -> int:
+        """Copy the source's document verbatim; only a changed keyword
+        selection in step 1 is applied to the copy."""
+        source = self.db.get_application(self._clone_from)
+        doc_json = None
+        if source and source.get("resume_doc"):
+            doc = resume_doc.load(source["resume_doc"])
+            chosen = list(job_data.get("extra_kw_ids", []))
+            if chosen != resume_doc.keyword_ids(doc):
+                resume_doc.set_keywords(doc, chosen, self.db.get_keywords())
+                doc_json = resume_doc.dumps(doc)
+        return self.db.clone_application(
+            source_id=self._clone_from,
+            company_name=job_data["company_name"],
+            position_name=job_data["position_name"],
+            profile_id=job_data["profile_id"],
+            job_posting_url=job_data.get("job_posting_url", ""),
+            status_id=job_data["status_id"],
+            resume_doc=doc_json,
+            referrals=referrals,
+        )
 
     def _build_step2(self, job_data: dict):
         if self._stack.count() > 1:
@@ -124,6 +136,7 @@ class WizardWidget(QWidget):
         )
         step2.back_requested.connect(self.closed)
         step2.saved.connect(self._on_saved)
+        step2.library_changed.connect(self.library_changed)
         self._stack.addWidget(step2)
 
     def _on_saved(self, application_id: int):

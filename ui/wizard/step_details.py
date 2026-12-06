@@ -22,6 +22,7 @@ from PySide6.QtWidgets import (
 )
 
 from db.database import Database
+from resume import doc as resume_doc
 from ui.widgets import section_title, hline, primary_btn, field, KeywordTagger
 
 
@@ -214,9 +215,7 @@ class StepDetails(QWidget):
         hint.setStyleSheet("color: #a6adc8; font-size: 12px;")
         outer.addWidget(hint)
 
-        import json
-
-        saved_extra = json.loads((application or {}).get("extra_keywords", "[]"))
+        saved_extra = list((application or {}).get("keyword_ids") or [])
         all_kw = self.db.get_keywords()
         self.kw_tagger = KeywordTagger(all_kw, saved_extra)
         outer.addWidget(self.kw_tagger)
@@ -279,12 +278,13 @@ class StepDetails(QWidget):
 
     @staticmethod
     def _clone_prefill(source: dict) -> dict:
-        """Step-1 prefill from a cloned application, minus job-specific fields."""
-        keywords = source.get("keyword_list") or source.get("extra_keywords") or "[]"
-        return {
-            "profile_id": source.get("profile_id"),
-            "extra_keywords": keywords,
-        }
+        """Step-1 prefill from a cloned application, minus job-specific fields:
+        the profile, and the keywords of the source's resume document."""
+        try:
+            keyword_ids = resume_doc.keyword_ids(resume_doc.load(source.get("resume_doc")))
+        except ValueError:
+            keyword_ids = []
+        return {"profile_id": source.get("profile_id"), "keyword_ids": keyword_ids}
 
     def _load_profiles(self, selected_id: int | None = None):
         self.f_profile.clear()

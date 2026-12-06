@@ -7,10 +7,11 @@ Preview-pipeline benchmark: per-stage latency vs. the real-time budget.
       [--cprofile] [--typing] [--json out.json] [--no-fail]
 
 Modes
-  default    Calls generate_resume_pdf_for_app() N times on a synthetic
-             fixture, changing one bullet each run (like a keystroke; identical
-             input would let Typst's memoization cheat), and reports the
-             spans recorded by perf/trace.py: p50/p95/max, cold vs warm.
+  default    Calls resume.render.render_main() N times on a synthetic
+             fixture's resume document, changing one bullet each run (like a
+             keystroke; identical input would let Typst's memoization cheat),
+             and reports the spans recorded by perf/trace.py: p50/p95/max,
+             cold vs warm. No database is read while rendering.
   --cprofile Top 30 functions (tottime) across 20 warm renders.
   --typing   Drives a real StepPreview: types into a bullet editor at
              8 chars/s and measures keypress → preview painted, per-stage
@@ -23,6 +24,7 @@ unless --no-fail.
 from __future__ import annotations
 
 import argparse
+import copy
 import cProfile
 import json
 import pstats
@@ -46,7 +48,7 @@ LARGE_FACTOR = 1.5  # the large fixture may use 1.5x the budget
 BUDGET_STAGES = {
     "coalesce_wait": 16,
     "get_state": 3,
-    "data": 5,  # db_connect + get_resume_data + assemble + template
+    "data": 5,  # main (JSON) -> view model; no database reads
     "engine": 60,
     "handoff_load": 6,  # worker done -> QPdfDocument loaded
     "paint": 10,
@@ -98,41 +100,33 @@ def budget_for(stage: str, size: str) -> float:
 # ── headless stage benchmark ─────────────────────────────────────────
 
 
-def _keystroke_kwargs(fx, i: int) -> dict:
-    """Simulate the i-th keystroke: one bullet override grows by one char."""
-    kwargs = dict(fx.gen_kwargs)
-    first_job = next(iter(fx.gen_kwargs["included_bullets_map"].values()))
-    kwargs["bullet_overrides"] = {first_job[0]: "Edited bullet " + "x" * i}
-    return kwargs
+def _keystroke_main(fx, i: int) -> str:
+    """Simulate the i-th keystroke: the first bullet grows by one char.
+    Returns the serialized ``main``, as StepPreview hands it to the worker."""
+    main = copy.deepcopy(fx.doc["main"])
+    experience = next(s for s in main["sections"] if s["kind"] == "experience")
+    experience["items"][0]["bullets"][0]["text"] = "Edited bullet " + "x" * i
+    return json.dumps(main, ensure_ascii=False)
 
 
 def bench_stages(size: str, runs: int, workdir: Path) -> dict:
-    from resume.generator import generate_resume_pdf_for_app
+    from resume.render import render_main
 
     fx = build_fixture(workdir / f"stages-{size}.db", size)
     trace.reset()
     for i in range(runs + 1):  # token 0 = cold
+        main_json = _keystroke_main(fx, i)
         with trace.bind(i), trace.span("total"):
-            generate_resume_pdf_for_app(
-                fx.db_path, fx.profile_id, **_keystroke_kwargs(fx, i)
-            )
+            render_main(main_json)
     toks = by_token(trace.records())
 
     def stage_rows(tokens: list[int]) -> dict[str, list[float]]:
         rows: dict[str, list[float]] = defaultdict(list)
         for t in tokens:
             ev = toks[t]
-            rows["db_connect"].append(dur_ms(ev, "db_connect"))
-            rows["get_resume_data"].append(dur_ms(ev, "get_resume_data"))
-            rows["assemble"].append(
-                dur_ms(ev, "assemble") - dur_ms(ev, "get_resume_data")
-            )
             rows["template_render"].append(dur_ms(ev, "template_render"))
             rows["engine"].append(dur_ms(ev, "engine"))
-            rows["data"].append(
-                dur_ms(ev, "db_connect") + dur_ms(ev, "assemble")
-                + dur_ms(ev, "template_render")
-            )
+            rows["data"].append(dur_ms(ev, "template_render"))
             rows["total"].append(dur_ms(ev, "total"))
         return rows
 
@@ -173,15 +167,15 @@ def failed(checks: dict) -> bool:
 
 
 def profile_engine(size: str, workdir: Path) -> None:
-    from resume.generator import generate_resume_pdf_for_app
+    from resume.render import render_main
 
     fx = build_fixture(workdir / f"prof-{size}.db", size)
-    generate_resume_pdf_for_app(fx.db_path, fx.profile_id, **fx.gen_kwargs)
+    render_main(_keystroke_main(fx, 0))
+    inputs = [_keystroke_main(fx, i) for i in range(1, 21)]
     prof = cProfile.Profile()
     prof.enable()
-    for i in range(1, 21):
-        generate_resume_pdf_for_app(fx.db_path, fx.profile_id,
-                                    **_keystroke_kwargs(fx, i))
+    for main_json in inputs:
+        render_main(main_json)
     prof.disable()
     print(f"\n### cProfile {size}: top 30 by tottime (20 renders)\n")
     print("```")
@@ -222,7 +216,8 @@ def bench_typing(size: str, chars: int, interval_ms: int, workdir: Path) -> dict
 
     from db.database import Database
     from perf.qt_probe import EventLoopLagProbe
-    from ui.wizard.step_preview import StepPreview, _BulletSubItem
+    from ui.wizard.sections.experience import BulletItem
+    from ui.wizard.step_preview import StepPreview
 
     app = QApplication.instance() or QApplication(sys.argv)  # noqa: F841
     fx = build_fixture(workdir / f"typing-{size}-{interval_ms}.db", size)
@@ -244,7 +239,7 @@ def bench_typing(size: str, chars: int, interval_ms: int, workdir: Path) -> dict
         _run_loop_until(lambda: False, 300)  # let the last paint land
 
     settle()  # initial render + save
-    editor = step.findChildren(_BulletSubItem)[0].edit
+    editor = step.findChildren(BulletItem)[0].edit
     editor.setFocus()
     editor.moveCursor(editor.textCursor().MoveOperation.End)
 
@@ -300,8 +295,7 @@ def _typing_metrics(recs: list[dict], size: str) -> dict:
         if "worker_start" in ev:
             ready = ev["get_state"]["t"] + ev["get_state"]["dur"]
             stages["pool_wait"].append((ev["worker_start"]["t"] - ready) / MS)
-        stages["data"].append(dur_ms(ev, "db_connect") + dur_ms(ev, "assemble")
-                              + dur_ms(ev, "template_render"))
+        stages["data"].append(dur_ms(ev, "template_render"))
         stages["engine"].append(dur_ms(ev, "engine"))
         engine_end = ev["engine"]["t"] + ev["engine"]["dur"]
         if "doc_ready" in ev:

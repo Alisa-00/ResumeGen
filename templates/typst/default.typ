@@ -2,7 +2,7 @@
 // Typst port of templates/html/default.html + default.css.
 //
 // All resume data arrives as ONE JSON string in sys.inputs.data, built by
-// pdf/typst_engine.py:context_to_typst_data(). Strings from JSON are inserted
+// resume/render.py:view_model(). Strings from JSON are inserted
 // as plain text, never evaluated as markup, so user content such as
 // "#set page(...)" or "*bold*" renders literally — no escaping needed.
 //

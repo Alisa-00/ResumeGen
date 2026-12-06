@@ -160,13 +160,17 @@ def test_end_to_end_convergence():
 def test_version_gating_blocks_other_major():
     server = FakeServer()
     server.snapshots["x"] = SnapshotMeta(
-        snapshot_id="x", device_id="other", major=1, minor=0, seq=5,
+        snapshot_id="x", device_id="other", major=0, minor=1, seq=5,
         is_full=True, base_seq=0, sha256="", size=0, chunk_count=0,
     )
     with tempfile.TemporaryDirectory() as d:
-        eng = _engine(Path(d), "a", server)  # local data_version == APP_VERSION (0,1)
-        assert APP_VERSION[0] == 0
-        assert eng.pull_fetch() is None, "must not pull a different major"
+        eng = _engine(Path(d), "a", server)  # local data_version == APP_VERSION (1,0)
+        assert APP_VERSION == (1, 0)
+        assert eng.db.data_version() == (1, 0)
+        assert eng.pull_fetch() is None, "a 1.0 client must not pull a 0.x snapshot"
+    # and the other way round: a 0.x client never adopts a 1.0 snapshot
+    assert is_compatible((0, 1), (1, 0)) is False
+    assert is_compatible((1, 0), (0, 1)) is False
 
 
 def test_first_sync_guard_blocks_stale_push():

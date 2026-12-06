@@ -1,50 +1,47 @@
 """
 ui/wizard/step_preview.py
 Wizard step 2: live resume editor + PDF preview.
+
+The editor works on the application's resume document (resume/doc.py) in
+memory. The section editors (ui/wizard/sections/) write edits into
+``doc["main"]``; every change re-renders from ``main`` on a worker thread and
+the document is saved (deferred) to job_application.resume_doc. The library is
+read only by "Refresh from library" and "Save to library".
 """
 
 from __future__ import annotations
-import json
-from pathlib import Path
-from datetime import date
 
-from PySide6.QtCore import Qt, Signal, QTimer, QThreadPool, QRunnable, QObject
+import json
+import sqlite3
+from datetime import date
+from pathlib import Path
+
+from PySide6.QtCore import QObject, QRunnable, Qt, QThreadPool, QTimer, Signal
 from PySide6.QtWidgets import (
-    QWidget,
-    QVBoxLayout,
-    QHBoxLayout,
-    QSplitter,
-    QLabel,
-    QLineEdit,
-    QPushButton,
-    QButtonGroup,
-    QRadioButton,
-    QScrollArea,
-    QFrame,
     QDialog,
-    QListWidget,
-    QListWidgetItem,
-    QDialogButtonBox,
+    QFrame,
+    QHBoxLayout,
+    QLabel,
     QMessageBox,
+    QPushButton,
+    QScrollArea,
     QSizePolicy,
-    QTextEdit,
-    QComboBox,
+    QSplitter,
+    QVBoxLayout,
+    QWidget,
 )
 
 from db.database import Database
 from pdf.display import PdfPreviewWidget
 from perf import trace
-from ui.widgets import primary_btn, flat_link_btn, small_danger_btn, check_box
+from resume import doc as resume_doc
+from resume.render import render_main
+from resume.sections import REGISTRY, ItemType
+from ui.widgets import primary_btn
+from ui.wizard.refresh_dialog import RefreshDialog
+from ui.wizard.sections import EDITORS
+from ui.wizard.sections._common import EditorContext, SectionList, SectionRow
 
-SECTION_LABELS = {
-    "contact": "Contact",
-    "summary": "Summary",
-    "experience": "Experience",
-    "education": "Education",
-    "languages": "Languages",
-    "projects": "Projects",
-    "keywords": "Skills / Keywords",
-}
 # A change renders on the next event-loop turn (so the several signals one
 # edit can emit collapse into one render). While a render is in flight, further
 # changes only mark the state dirty; when it finishes, one more render runs with
@@ -54,26 +51,6 @@ COALESCE_MS = 0
 # real disk is ~2 ms with spikes past 40 ms (fsync), too slow for every keypress
 # on the UI thread. Pending saves are flushed on download, back, hide and close.
 SAVE_IDLE_MS = 1000
-
-
-# ── shared layout helpers ─────────────────────────────────────────────
-
-
-def _reorder_layout(layout, items: list) -> None:
-    """Remove all items from layout then reinsert in current list order."""
-    for item in items:
-        layout.removeWidget(item)
-    for i, item in enumerate(items):
-        layout.insertWidget(i, item)
-
-
-def _toggle_expand(
-    btn: QPushButton, body: QWidget, expanded: str, collapsed: str
-) -> None:
-    """Toggle body visibility and update btn text accordingly."""
-    v = not body.isVisible()
-    body.setVisible(v)
-    btn.setText(expanded if v else collapsed)
 
 
 # ── worker ────────────────────────────────────────────────────────────
@@ -102,1362 +79,13 @@ class _Task(QRunnable):
             self.sigs.error.emit(str(e))
 
 
-# ── picker dialog ─────────────────────────────────────────────────────
-
-
-class _PickerDialog(QDialog):
-    def __init__(self, title: str, items: list[tuple[int, str]], parent=None):
-        super().__init__(parent)
-        self.setWindowTitle(title)
-        self.setMinimumWidth(400)
-        layout = QVBoxLayout(self)
-        self._list = QListWidget()
-        for item_id, label in items:
-            item = QListWidgetItem(label)
-            item.setData(Qt.ItemDataRole.UserRole, item_id)
-            self._list.addItem(item)
-        layout.addWidget(self._list)
-        btns = QDialogButtonBox(
-            QDialogButtonBox.StandardButton.Ok | QDialogButtonBox.StandardButton.Cancel
-        )
-        btns.accepted.connect(self.accept)
-        btns.rejected.connect(self.reject)
-        layout.addWidget(btns)
-
-    def selected_id(self):
-        item = self._list.currentItem()
-        return item.data(Qt.ItemDataRole.UserRole) if item else None
-
-
-# ── bullet sub-item ───────────────────────────────────────────────────
-
-
-class _BulletSubItem(QWidget):
-    changed = Signal()
-    removed = Signal(object)
-    moved_up = Signal(object)
-    moved_down = Signal(object)
-
-    def __init__(
-        self, bullet: dict | None = None, override: str | None = None, parent=None
-    ):
-        super().__init__(parent)
-        self.bullet_id = bullet["id"] if bullet else None
-        self._original = bullet["text"] if bullet else ""
-
-        hl = QHBoxLayout(self)
-        hl.setContentsMargins(0, 1, 0, 1)
-        hl.setSpacing(4)
-
-        for arrow, sig in [("▲", self.moved_up), ("▼", self.moved_down)]:
-            btn = QPushButton(arrow)
-            btn.setFixedSize(48, 48)
-            btn.setFlat(True)
-            btn.setStyleSheet(
-                "QPushButton { font-size: 22px; color: #89b4fa;"
-                " background-color: #313244; border-radius: 6px; border: none;"
-                " min-height: 0; min-width: 0; }"
-                "QPushButton:hover { background-color: #45475a; }"
-            )
-            btn.clicked.connect(lambda _=None, s=sig: s.emit(self))
-            hl.addWidget(btn)
-
-        self.edit = QTextEdit(override if override is not None else self._original)
-        self.edit.setFixedHeight(72)
-        self.edit.setStyleSheet(
-            "QTextEdit { font-size: 16px; border: 1px solid #313244; border-radius: 4px; }"
-        )
-        self.edit.textChanged.connect(self.changed)
-        hl.addWidget(self.edit, 1)
-
-        rst = QPushButton("↺")
-        rst.setFixedSize(28, 28)
-        rst.setFlat(True)
-        rst.setStyleSheet(
-            "QPushButton { color: #a6adc8; background: transparent; border: none; min-height:0; min-width:0; }"
-        )
-        rst.setToolTip("Reset to original")
-        rst.clicked.connect(lambda: self.edit.setText(self._original))
-        hl.addWidget(rst)
-
-        rm = small_danger_btn()
-        rm.clicked.connect(lambda: self.removed.emit(self))
-        hl.addWidget(rm)
-
-    def current_text(self) -> str:
-        return self.edit.toPlainText()
-
-    def is_overridden(self) -> bool:
-        return self.bullet_id is not None and self.edit.toPlainText() != self._original
-
-
-class _BulletSubList(QWidget):
-    changed = Signal()
-
-    def __init__(
-        self,
-        bullets: list[dict],
-        overrides: dict[int, str],
-        all_bullets: list[dict],
-        parent=None,
-    ):
-        super().__init__(parent)
-        self._all_bullets = all_bullets
-        self._items: list[_BulletSubItem] = []
-
-        root = QVBoxLayout(self)
-        root.setContentsMargins(0, 0, 0, 0)
-        root.setSpacing(2)
-
-        self._list_layout = QVBoxLayout()
-        self._list_layout.setContentsMargins(0, 0, 0, 0)
-        self._list_layout.setSpacing(2)
-        root.addLayout(self._list_layout)
-
-        add_btn = flat_link_btn("+ Add bullet point")
-        add_btn.clicked.connect(self._pick_bullet)
-        root.addWidget(add_btn)
-
-        for bp in bullets:
-            self._add_item(bp, overrides.get(bp["id"]))
-
-    def _add_item(self, bullet: dict | None, override: str | None = None):
-        item = _BulletSubItem(bullet, override)
-        item.changed.connect(self.changed)
-        item.removed.connect(self._remove)
-        item.moved_up.connect(lambda i: self._move(i, -1))
-        item.moved_down.connect(lambda i: self._move(i, +1))
-        self._items.append(item)
-        self._list_layout.addWidget(item)
-
-    def _remove(self, item: _BulletSubItem):
-        self._items.remove(item)
-        self._list_layout.removeWidget(item)
-        item.deleteLater()
-        self.changed.emit()
-
-    def _move(self, item: _BulletSubItem, delta: int):
-        idx = self._items.index(item)
-        new = idx + delta
-        if new < 0 or new >= len(self._items):
-            return
-        self._items[idx], self._items[new] = self._items[new], self._items[idx]
-        _reorder_layout(self._list_layout, self._items)
-        self.changed.emit()
-
-    def _pick_bullet(self):
-        current_ids = {i.bullet_id for i in self._items if i.bullet_id is not None}
-        available = [
-            (bp["id"], bp["text"][:70] + ("…" if len(bp["text"]) > 70 else ""))
-            for bp in self._all_bullets
-            if bp["id"] not in current_ids
-        ]
-        if not available:
-            QMessageBox.information(
-                self.window(),
-                "Nothing to add",
-                "All bullet points are already included.",
-            )
-            return
-        dlg = _PickerDialog("Add Bullet Point", available, self)
-        if dlg.exec() == QDialog.DialogCode.Accepted:
-            bid = dlg.selected_id()
-            if bid:
-                bp = next(b for b in self._all_bullets if b["id"] == bid)
-                self._add_item(bp)
-                self.changed.emit()
-
-    def get_overrides(self) -> dict[int, str]:
-        return {i.bullet_id: i.current_text() for i in self._items if i.is_overridden()}
-
-    def get_included_ids(self) -> list[int]:
-        return [i.bullet_id for i in self._items if i.bullet_id is not None]
-
-
-# ── sub-item base ─────────────────────────────────────────────────────
-
-
-class _SubItem(QWidget):
-    removed = Signal(object)
-    moved_up = Signal(object)
-    moved_down = Signal(object)
-    changed = Signal()
-
-    def __init__(self, item_id: int, header_text: str, parent=None):
-        super().__init__(parent)
-        self.item_id = item_id
-
-        root = QVBoxLayout(self)
-        root.setContentsMargins(0, 0, 0, 2)
-        root.setSpacing(0)
-
-        hdr = QWidget()
-        hdr.setStyleSheet(
-            "QWidget { background: #252535; border: 1px solid #313244; border-radius: 3px; }"
-        )
-        hl = QHBoxLayout(hdr)
-        hl.setContentsMargins(8, 4, 8, 4)
-        hl.setSpacing(6)
-
-        for arrow, sig in [("▲", self.moved_up), ("▼", self.moved_down)]:
-            btn = QPushButton(arrow)
-            btn.setFixedSize(48, 48)
-            btn.setFlat(True)
-            btn.setStyleSheet(
-                "QPushButton { font-size: 22px; color: #89b4fa;"
-                " background-color: #313244; border-radius: 6px; border: none;"
-                " min-height: 0; min-width: 0; }"
-                "QPushButton:hover { background-color: #45475a; }"
-            )
-            btn.clicked.connect(lambda _=None, s=sig: s.emit(self))
-            hl.addWidget(btn)
-
-        lbl = QLabel(header_text)
-        lbl.setStyleSheet("color: #cdd6f4; font-size: 18px;")
-        hl.addWidget(lbl, 1)
-
-        self._expand_btn = QPushButton("▶ Edit")
-        self._expand_btn.setFixedHeight(48)
-        self._expand_btn.setFlat(True)
-        self._expand_btn.setStyleSheet(
-            "QPushButton { color: #89b4fa; font-size: 20px; padding: 0 8px;"
-            " background: transparent; border: none; min-height: 0; }"
-            "QPushButton:hover { color: #74c7ec; }"
-        )
-        self._expand_btn.clicked.connect(self._toggle)
-        hl.addWidget(self._expand_btn)
-
-        rm = small_danger_btn()
-        rm.clicked.connect(lambda: self.removed.emit(self))
-        hl.addWidget(rm)
-
-        self._body = QWidget()
-        self._body.setStyleSheet(
-            "QWidget { background: #181825; border: 1px solid #313244; border-top: none; border-radius: 0 0 3px 3px; }"
-        )
-        self._body_layout = QVBoxLayout(self._body)
-        self._body_layout.setContentsMargins(12, 8, 12, 8)
-        self._body_layout.setSpacing(6)
-        self._body.setVisible(False)
-
-        root.addWidget(hdr)
-        root.addWidget(self._body)
-
-    def _toggle(self):
-        _toggle_expand(self._expand_btn, self._body, "▼ Edit", "▶ Edit")
-
-    def _add_body_row(self, label: str, widget: QWidget):
-        row = QHBoxLayout()
-        lbl = QLabel(label)
-        lbl.setFixedWidth(90)
-        lbl.setStyleSheet("color: #a6adc8; font-size: 16px;")
-        row.addWidget(lbl)
-        row.addWidget(widget, 1)
-        self._body_layout.addLayout(row)
-
-
-# ── section content widgets ───────────────────────────────────────────
-
-
-class _ContactContent(QWidget):
-    changed = Signal()
-
-    def __init__(
-        self, contact: dict, websites: list[dict], all_websites: list[dict], parent=None
-    ):
-        super().__init__(parent)
-        self._all_websites = all_websites
-        self._site_rows: list[tuple[dict, QWidget, QLineEdit]] = []
-
-        root = QVBoxLayout(self)
-        root.setContentsMargins(0, 0, 0, 0)
-        root.setSpacing(8)
-
-        self._fields: dict[str, QLineEdit] = {}
-        for key, label, placeholder in [
-            ("name", "Name", "Full name"),
-            ("email", "Email", "email@example.com"),
-            ("phone", "Phone", "+1 555 000 0000"),
-            ("location", "Location", "City, Country"),
-        ]:
-            row = QHBoxLayout()
-            row.setContentsMargins(0, 0, 0, 0)
-            row.setSpacing(12)
-            lbl = QLabel(label)
-            lbl.setFixedWidth(100)
-            lbl.setStyleSheet(
-                "color: #a6adc8; font-size: 18px;"
-                " border: 1px solid #313244; border-radius: 3px; padding: 4px 6px;"
-            )
-            f = QLineEdit(contact.get(key) or "")
-            f.setPlaceholderText(placeholder)
-            f.textChanged.connect(self.changed)
-            self._fields[key] = f
-            row.addWidget(lbl)
-            row.addWidget(f, 1)
-            root.addLayout(row)
-
-        lbl_sites = QLabel("Websites")
-        lbl_sites.setStyleSheet(
-            "color: #a6adc8; font-size: 18px; font-weight: bold; margin-top: 4px; border: none;"
-        )
-        root.addWidget(lbl_sites)
-
-        self._sites_layout = QVBoxLayout()
-        self._sites_layout.setContentsMargins(0, 0, 0, 0)
-        self._sites_layout.setSpacing(4)
-        root.addLayout(self._sites_layout)
-
-        for site in websites:
-            self._add_site_row(site)
-
-        add_btn = flat_link_btn("+ Add website")
-        add_btn.clicked.connect(self._pick_site)
-        root.addWidget(add_btn)
-
-    def _add_site_row(self, site: dict):
-        row_w = QWidget()
-        hl = QHBoxLayout(row_w)
-        hl.setContentsMargins(0, 0, 0, 0)
-        hl.setSpacing(8)
-
-        lbl = QLabel(f"{site.get('label', '')}:")
-        lbl.setFixedWidth(100)
-        lbl.setStyleSheet(
-            "color: #a6adc8; font-size: 18px;"
-            " border: 1px solid #313244; border-radius: 3px; padding: 4px 6px;"
-        )
-        url_edit = QLineEdit(site.get("url", ""))
-        url_edit.textChanged.connect(self.changed)
-
-        rm = small_danger_btn()
-        rm.clicked.connect(lambda _=None, s=site, w=row_w: self._remove_site(s, w))
-
-        hl.addWidget(lbl)
-        hl.addWidget(url_edit, 1)
-        hl.addWidget(rm)
-
-        self._site_rows.append((site, row_w, url_edit))
-        self._sites_layout.addWidget(row_w)
-        self.changed.emit()
-
-    def _remove_site(self, site: dict, row_w: QWidget):
-        self._site_rows = [(s, w, e) for s, w, e in self._site_rows if w is not row_w]
-        self._sites_layout.removeWidget(row_w)
-        row_w.deleteLater()
-        self.changed.emit()
-
-    def _pick_site(self):
-        active_labels = {s.get("label") for s, _, _ in self._site_rows}
-        available = [
-            (i, f"{s.get('label', '')} — {s.get('url', '')}")
-            for i, s in enumerate(self._all_websites)
-            if s.get("label") not in active_labels
-        ]
-        if not available:
-            QMessageBox.information(
-                self.window(),
-                "No more websites",
-                "All saved websites are already included. Add more in the Contact section.",
-            )
-            return
-        dlg = _PickerDialog("Add Website", available, self)
-        if dlg.exec() == QDialog.DialogCode.Accepted:
-            idx = dlg.selected_id()
-            if idx is not None:
-                self._add_site_row(self._all_websites[idx])
-
-    def get_data(self) -> tuple[dict, list[dict]]:
-        contact = {k: f.text().strip() for k, f in self._fields.items()}
-        websites = [{**s, "url": e.text().strip()} for s, _, e in self._site_rows]
-        return contact, websites
-
-
-class _SummaryContent(QWidget):
-    changed = Signal()
-
-    def __init__(
-        self,
-        profiles: list[dict],
-        current_profile_id: int,
-        saved_text_override: str | None = None,
-        parent=None,
-    ):
-        super().__init__(parent)
-        self._group = QButtonGroup(self)
-
-        root = QVBoxLayout(self)
-        root.setContentsMargins(0, 0, 0, 0)
-        root.setSpacing(6)
-
-        if not any(p.get("summary") for p in profiles):
-            root.addWidget(
-                QLabel("No summaries saved. Add one in the Summary section.")
-            )
-            self._edit = QTextEdit()
-            self._edit.setFixedHeight(120)
-            self._edit.setStyleSheet(
-                "QTextEdit { background: #141618; border: 2px solid #89b4fa;"
-                " border-radius: 4px; padding: 4px 8px; }"
-            )
-            self._edit.textChanged.connect(self.changed)
-            root.addWidget(self._edit)
-            return
-
-        # radio container
-        radio_container = QWidget()
-        radio_container.setStyleSheet(
-            "QWidget#radioContainer { border: 1px solid #6c7086;"
-            " border-radius: 4px; background: transparent; }"
-        )
-        radio_container.setObjectName("radioContainer")
-        radio_layout = QVBoxLayout(radio_container)
-        radio_layout.setContentsMargins(6, 4, 6, 4)
-        radio_layout.setSpacing(2)
-
-        for p in profiles:
-            summary = (p.get("summary") or "").strip()
-            if not summary:
-                continue
-            rb_row = QWidget()
-            rb_row.setSizePolicy(
-                QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Minimum
-            )
-            rbl = QHBoxLayout(rb_row)
-            rbl.setContentsMargins(4, 2, 4, 2)
-            rbl.setSpacing(8)
-            rb = QRadioButton()
-            rb.setStyleSheet("""
-                QRadioButton { border: none; background: transparent; }
-                QRadioButton::indicator { width: 16px; height: 16px;
-                    border: 2px solid #89b4fa; border-radius: 8px; background: transparent; }
-                QRadioButton::indicator:checked { background: #89b4fa; }
-                QRadioButton::indicator:hover { border-color: #cdd6f4; }
-            """)
-            rb.setProperty("profile_id", p["id"])
-            rb.setProperty("summary_text", summary)
-            self._group.addButton(rb)
-            lbl = QLabel(f"<b>{p['name']}</b>  —  {summary}")
-            lbl.setStyleSheet(
-                "QLabel { font-size: 15px; color: #a6adc8; border: none; background: transparent; }"
-            )
-            lbl.setWordWrap(True)
-            lbl.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Minimum)
-            lbl.mousePressEvent = lambda _e, r=rb: r.setChecked(True)
-            rbl.addWidget(rb)
-            rbl.addWidget(lbl, 1)
-            radio_layout.addWidget(rb_row)
-
-        root.addWidget(radio_container)
-
-        sep = QFrame()
-        sep.setFrameShape(QFrame.Shape.HLine)
-        sep.setStyleSheet("color: #313244;")
-        root.addWidget(sep)
-
-        self._edit = QTextEdit()
-        self._edit.setFixedHeight(120)
-        self._edit.setStyleSheet(
-            "QTextEdit { background: #141618; border: 2px solid #89b4fa;"
-            " border-radius: 4px; padding: 4px 8px; }"
-        )
-        self._edit.textChanged.connect(self.changed)
-        root.addWidget(self._edit)
-
-        self._group.buttonToggled.connect(self._on_radio_toggled)
-
-        # pre-select current profile, fall back to first with a summary
-        chosen_btn = None
-        for btn in self._group.buttons():
-            if btn.property("profile_id") == current_profile_id:
-                chosen_btn = btn
-                break
-        if chosen_btn is None and self._group.buttons():
-            chosen_btn = self._group.buttons()[0]
-
-        if chosen_btn:
-            chosen_btn.setChecked(True)
-            if saved_text_override is not None:
-                self._edit.blockSignals(True)
-                self._edit.setPlainText(saved_text_override)
-                self._edit.blockSignals(False)
-
-    def _on_radio_toggled(self, btn, checked: bool):
-        if not checked:
-            return
-        actual = self._group.checkedButton()
-        if actual is None:
-            return
-        self._edit.blockSignals(True)
-        self._edit.setPlainText(actual.property("summary_text"))
-        self._edit.blockSignals(False)
-        self.changed.emit()
-
-    def get_text_override(self) -> str:
-        return self._edit.toPlainText().strip()
-
-
-class _ExperienceItem(_SubItem):
-    def __init__(
-        self,
-        job: dict,
-        overrides: dict[int, str],
-        exp_override: dict | None = None,
-        included_bullet_ids: list[int] | None = None,
-        parent=None,
-    ):
-        label = f"{job['position_name']} — {job['organization_name']}"
-        super().__init__(job["id"], label, parent)
-        self._original = job
-        eo = exp_override or {}
-        all_bullets = job.get("bullet_points", [])
-        if included_bullet_ids is not None:
-            id_order = {bid: i for i, bid in enumerate(included_bullet_ids)}
-            active = sorted(
-                [b for b in all_bullets if b["id"] in id_order],
-                key=lambda b: id_order[b["id"]],
-            )
-        else:
-            active = all_bullets
-
-        # Per-application company info (shown first)
-        meta_lbl = QLabel("Per-application company info")
-        meta_lbl.setStyleSheet("color: #a6adc8; font-size: 16px; font-weight: bold;")
-        self._body_layout.addWidget(meta_lbl)
-
-        # Check if key exists in override (even if empty string)
-        if "organization_description" in eo:
-            desc_val = eo["organization_description"]  # Use saved (even if empty)
-        else:
-            desc_val = job.get("organization_description") or ""  # First load only
-        self._f_desc = QLineEdit(desc_val)
-        self._f_desc.setPlaceholderText("e.g. startup working on X")
-        self._f_desc.setStyleSheet(
-            "QLineEdit { background: #141618; border: 1px solid #89b4fa; border-radius: 4px; padding: 4px 8px; }"
-        )
-        self._f_desc.textChanged.connect(self.changed)
-        self._add_body_row("Description", self._f_desc)
-
-        # Check if key exists in override (even if empty string)
-        if "organization_website" in eo:
-            url_val = eo["organization_website"]  # Use saved (even if empty)
-        else:
-            url_val = job.get("organization_website") or ""  # First load only
-        self._f_url = QLineEdit(url_val)
-        self._f_url.setPlaceholderText("https://company.com")
-        self._f_url.setStyleSheet(
-            "QLineEdit { background: #141618; border: 1px solid #89b4fa; border-radius: 4px; padding: 4px 8px; }"
-        )
-        self._f_url.textChanged.connect(self.changed)
-        self._add_body_row("Website", self._f_url)
-
-        # Divider before bullets
-        sep = QFrame()
-        sep.setFrameShape(QFrame.Shape.HLine)
-        sep.setStyleSheet("color: #313244; margin-top: 8px;")
-        self._body_layout.addWidget(sep)
-
-        # Bullet points section
-        self._bullet_list = _BulletSubList(active, overrides, all_bullets)
-        self._bullet_list.changed.connect(self.changed)
-        self._body_layout.addWidget(self._bullet_list)
-
-    def get_overrides(self) -> tuple[dict[int, str], dict]:
-        bullet_ovs = self._bullet_list.get_overrides()
-        # Always include org fields so they persist in application data
-        # This ensures application data is the single source of truth
-        meta = {
-            "organization_description": self._f_desc.text().strip(),
-            "organization_website": self._f_url.text().strip(),
-        }
-        return bullet_ovs, meta
-
-    def get_meta_override(self) -> dict:
-        """Return current metadata values for preview regeneration (including blanks)."""
-        return {
-            "organization_description": self._f_desc.text().strip(),
-            "organization_website": self._f_url.text().strip(),
-        }
-
-
-class _EducationItem(_SubItem):
-    def __init__(self, edu: dict, override: dict | None = None, parent=None):
-        label = f"{edu.get('degree', '')} — {edu.get('school', '')}"
-        super().__init__(edu["id"], label, parent)
-        self._original = edu
-        o = override or {}
-
-        for field_key, label_text, placeholder in [
-            ("degree", "Degree", "e.g. B.Sc."),
-            ("school", "School", "e.g. MIT"),
-            ("school_url", "School URL", "https://university.edu"),
-            ("location", "Location", "e.g. Boston, MA"),
-            ("field", "Field", "e.g. Computer Science"),
-            ("start_date", "Start", "YYYY-MM"),
-            ("end_date", "End", "YYYY-MM"),
-        ]:
-            val = o.get(field_key, edu.get(field_key) or "")
-            w = QLineEdit(val)
-            w.setPlaceholderText(placeholder)
-            w.setStyleSheet(
-                "QLineEdit { background: #141618; border: 1px solid #89b4fa;"
-                " border-radius: 4px; padding: 2px 6px; }"
-            )
-            w.textChanged.connect(self.changed)
-            setattr(self, f"_f_{field_key}", w)
-            self._add_body_row(label_text, w)
-
-    def get_overrides(self) -> dict | None:
-        fields = [
-            "degree",
-            "school",
-            "school_url",
-            "location",
-            "field",
-            "start_date",
-            "end_date",
-        ]
-        result = {}
-        for f in fields:
-            current = getattr(self, f"_f_{f}").text().strip()
-            original = (self._original.get(f) or "").strip()
-            if current != original:
-                result[f] = current
-        return result if result else None
-
-
-class _ProjectItem(_SubItem):
-    def __init__(self, proj: dict, parent=None):
-        super().__init__(proj["id"], proj.get("name", ""), parent)
-        self._original_name = proj.get("name") or ""
-
-        # replace the read-only header label with an editable QLineEdit
-        hdr_layout = self.layout().itemAt(0).widget().layout()
-        for i in range(hdr_layout.count()):
-            w = hdr_layout.itemAt(i).widget()
-            if isinstance(w, QLabel) and w.text() == self._original_name:
-                self._name_edit = QLineEdit(self._original_name)
-                self._name_edit.setStyleSheet(
-                    "QLineEdit { color: #cdd6f4; font-size: 18px;"
-                    " background: #141618; border: 1px solid #89b4fa;"
-                    " border-radius: 4px; padding: 2px 6px; }"
-                )
-                self._name_edit.textChanged.connect(self.changed)
-                hdr_layout.replaceWidget(w, self._name_edit)
-                w.deleteLater()
-                break
-
-        for lbl, key in [("Link", "link"), ("Start", "start_date")]:
-            val = proj.get(key) or ""
-            if val:
-                w = QLabel(val)
-                w.setStyleSheet("color: #a6adc8; font-size: 16px;")
-                w.setWordWrap(True)
-                self._add_body_row(lbl, w)
-
-        self._text_edit = QTextEdit()
-        self._text_edit.setPlainText(proj.get("text") or "")
-        self._text_edit.setFixedHeight(120)
-        self._text_edit.setStyleSheet(
-            "QTextEdit { background: #141618; border: 2px solid #89b4fa;"
-            " border-radius: 4px; padding: 4px 8px; }"
-        )
-        self._text_edit.textChanged.connect(self.changed)
-        self._body_layout.addWidget(self._text_edit)
-
-    def get_text(self) -> str:
-        return self._text_edit.toPlainText().strip()
-
-    def get_name(self) -> str:
-        return self._name_edit.text().strip()
-
-
-class _SubList(QWidget):
-    changed = Signal()
-
-    def __init__(self, parent=None):
-        super().__init__(parent)
-        self._items: list[_SubItem] = []
-        self._layout = QVBoxLayout(self)
-        self._layout.setContentsMargins(0, 0, 0, 0)
-        self._layout.setSpacing(3)
-
-    def add_item(self, item: _SubItem):
-        item.removed.connect(self._remove)
-        item.moved_up.connect(lambda i: self._move(i, -1))
-        item.moved_down.connect(lambda i: self._move(i, +1))
-        item.changed.connect(self.changed)
-        self._items.append(item)
-        self._layout.addWidget(item)
-
-    def _remove(self, item: _SubItem):
-        self._items.remove(item)
-        self._layout.removeWidget(item)
-        item.deleteLater()
-        self.changed.emit()
-
-    def _move(self, item: _SubItem, delta: int):
-        idx = self._items.index(item)
-        new = idx + delta
-        if new < 0 or new >= len(self._items):
-            return
-        self._items[idx], self._items[new] = self._items[new], self._items[idx]
-        _reorder_layout(self._layout, self._items)
-        self.changed.emit()
-
-    def item_ids(self) -> list[int]:
-        return [i.item_id for i in self._items]
-
-
-class _ExperienceContent(QWidget):
-    changed = Signal()
-
-    def __init__(
-        self,
-        experiences: list[dict],
-        included_ids: list[int] | None,
-        overrides: dict[int, str],
-        included_bullets_map: dict[int, list[int]] | None = None,
-        exp_overrides: dict[int, dict] | None = None,
-        parent=None,
-    ):
-        super().__init__(parent)
-        self._all = experiences
-        self._overrides = overrides
-        self._included_bullets_map = included_bullets_map or {}
-        self._exp_overrides = exp_overrides or {}
-        root = QVBoxLayout(self)
-        root.setContentsMargins(0, 0, 0, 0)
-        root.setSpacing(4)
-        self._sublist = _SubList()
-        self._sublist.changed.connect(self.changed)
-        root.addWidget(self._sublist)
-        add_btn = flat_link_btn("+ Add experience")
-        add_btn.clicked.connect(self._add_picker)
-        root.addWidget(add_btn)
-        shown = experiences
-        if included_ids is not None:
-            id_map = {e["id"]: e for e in experiences}
-            shown = [id_map[i] for i in included_ids if i in id_map]
-        for job in shown:
-            self._add_item(job)
-
-    def _add_item(self, job: dict):
-        bullet_ids = (
-            self._included_bullets_map.get(job["id"])
-            if hasattr(self, "_included_bullets_map")
-            else None
-        )
-        exp_override = self._exp_overrides.get(job["id"])
-        item = _ExperienceItem(job, self._overrides, exp_override, bullet_ids)
-        self._sublist.add_item(item)
-
-    def _add_picker(self):
-        current = set(self._sublist.item_ids())
-        avail = [
-            (e["id"], f"{e['position_name']} — {e['organization_name']}")
-            for e in self._all
-            if e["id"] not in current
-        ]
-        if not avail:
-            QMessageBox.information(
-                self.window(), "Nothing to add", "All experiences are already included."
-            )
-            return
-        dlg = _PickerDialog("Add Experience", avail, self)
-        if dlg.exec() == QDialog.DialogCode.Accepted:
-            eid = dlg.selected_id()
-            if eid:
-                job = next(e for e in self._all if e["id"] == eid)
-                self._add_item(job)
-                self.changed.emit()
-
-    def included_ids(self) -> list[int]:
-        return self._sublist.item_ids()
-
-    def get_overrides(self) -> tuple[dict[int, str], dict[int, dict]]:
-        bullet_overrides = {}
-        meta_overrides = {}
-        for item in self._sublist._items:
-            if isinstance(item, _ExperienceItem):
-                bovs, meta = item.get_overrides()
-                bullet_overrides.update(bovs)
-                if meta:
-                    meta_overrides[item.item_id] = meta
-        return bullet_overrides, meta_overrides
-
-
-class _EducationContent(QWidget):
-    changed = Signal()
-
-    def __init__(
-        self,
-        education: list[dict],
-        included_ids: list[int] | None,
-        overrides: dict[int, dict] | None = None,
-        parent=None,
-    ):
-        super().__init__(parent)
-        self._all = education
-        self._overrides = overrides or {}
-        root = QVBoxLayout(self)
-        root.setContentsMargins(0, 0, 0, 0)
-        root.setSpacing(4)
-        self._sublist = _SubList()
-        self._sublist.changed.connect(self.changed)
-        root.addWidget(self._sublist)
-        add_btn = flat_link_btn("+ Add education")
-        add_btn.clicked.connect(self._add_picker)
-        root.addWidget(add_btn)
-        shown = education
-        if included_ids is not None:
-            id_map = {e["id"]: e for e in education}
-            shown = [id_map[i] for i in included_ids if i in id_map]
-        for edu in shown:
-            self._sublist.add_item(_EducationItem(edu, self._overrides.get(edu["id"])))
-
-    def _add_picker(self):
-        current = set(self._sublist.item_ids())
-        avail = [
-            (e["id"], f"{e.get('degree', '')} — {e.get('school', '')}")
-            for e in self._all
-            if e["id"] not in current
-        ]
-        if not avail:
-            QMessageBox.information(
-                self.window(),
-                "Nothing to add",
-                "All education entries are already included.",
-            )
-            return
-        dlg = _PickerDialog("Add Education", avail, self)
-        if dlg.exec() == QDialog.DialogCode.Accepted:
-            eid = dlg.selected_id()
-            if eid:
-                edu = next(e for e in self._all if e["id"] == eid)
-                self._sublist.add_item(_EducationItem(edu))
-                self.changed.emit()
-
-    def included_ids(self) -> list[int]:
-        return self._sublist.item_ids()
-
-    def get_overrides(self) -> dict[int, dict]:
-        result = {}
-        for item in self._sublist._items:
-            if isinstance(item, _EducationItem):
-                ov = item.get_overrides()
-                if ov:
-                    result[item.item_id] = ov
-        return result
-
-
-class _ProjectsContent(QWidget):
-    changed = Signal()
-
-    def __init__(
-        self, projects: list[dict], included_ids: list[int] | None, parent=None
-    ):
-        super().__init__(parent)
-        self._all = projects
-        root = QVBoxLayout(self)
-        root.setContentsMargins(0, 0, 0, 0)
-        root.setSpacing(4)
-        self._sublist = _SubList()
-        self._sublist.changed.connect(self.changed)
-        root.addWidget(self._sublist)
-        add_btn = flat_link_btn("+ Add project")
-        add_btn.clicked.connect(self._add_picker)
-        root.addWidget(add_btn)
-        shown = projects
-        if included_ids is not None:
-            id_map = {p["id"]: p for p in projects}
-            shown = [id_map[i] for i in included_ids if i in id_map]
-        for proj in shown:
-            self._sublist.add_item(_ProjectItem(proj))
-
-    def _add_picker(self):
-        current = set(self._sublist.item_ids())
-        avail = [
-            (p["id"], p.get("name", "")) for p in self._all if p["id"] not in current
-        ]
-        if not avail:
-            QMessageBox.information(
-                self.window(), "Nothing to add", "All projects are already included."
-            )
-            return
-        dlg = _PickerDialog("Add Project", avail, self)
-        if dlg.exec() == QDialog.DialogCode.Accepted:
-            pid = dlg.selected_id()
-            if pid:
-                proj = next(p for p in self._all if p["id"] == pid)
-                self._sublist.add_item(_ProjectItem(proj))
-                self.changed.emit()
-
-    def included_ids(self) -> list[int]:
-        return self._sublist.item_ids()
-
-    def get_text_overrides(self) -> dict[int, str]:
-        overrides = {}
-        for item in self._sublist._items:
-            if isinstance(item, _ProjectItem):
-                text = item.get_text()
-                original = next(
-                    (p.get("text") or "" for p in self._all if p["id"] == item.item_id),
-                    "",
-                )
-                if text != original.strip():
-                    overrides[item.item_id] = text
-        return overrides
-
-    def get_name_overrides(self) -> dict[int, str]:
-        overrides = {}
-        for item in self._sublist._items:
-            if isinstance(item, _ProjectItem):
-                name = item.get_name()
-                original = next(
-                    (p.get("name") or "" for p in self._all if p["id"] == item.item_id),
-                    "",
-                )
-                if name != original.strip():
-                    overrides[item.item_id] = name
-        return overrides
-
-
-class _LanguageRow(QWidget):
-    """Single language row: arrows, fixed name label, proficiency field, remove."""
-
-    removed = Signal(object)
-    moved_up = Signal(object)
-    moved_down = Signal(object)
-    changed = Signal()
-
-    def __init__(
-        self,
-        lang: dict,
-        proficiency_override: str | None = None,
-        parent=None,
-    ):
-        super().__init__(parent)
-        self.item_id = lang.get("id")
-        self._original = lang
-
-        root = QHBoxLayout(self)
-        root.setContentsMargins(0, 0, 0, 0)
-        root.setSpacing(8)
-
-        # Up/Down arrows (48x48, same as _SubItem)
-        for arrow, sig in [("▲", self.moved_up), ("▼", self.moved_down)]:
-            btn = QPushButton(arrow)
-            btn.setFixedSize(48, 48)
-            btn.setFlat(True)
-            btn.setStyleSheet(
-                "QPushButton { font-size: 22px; color: #89b4fa;"
-                " background-color: #313244; border-radius: 6px; border: none;"
-                " min-height: 0; min-width: 0; }"
-                "QPushButton:hover { background-color: #45475a; }"
-            )
-            btn.clicked.connect(lambda _=None, s=sig: s.emit(self))
-            root.addWidget(btn)
-
-        # Fixed language name label (like website label)
-        name_lbl = QLabel(f"{lang.get('name', '')}:")
-        name_lbl.setFixedWidth(120)
-        name_lbl.setStyleSheet(
-            "color: #a6adc8; font-size: 18px;"
-            " border: 1px solid #313244; border-radius: 3px; padding: 4px 6px;"
-        )
-        root.addWidget(name_lbl)
-
-        # Proficiency field (always visible, expands like website URL)
-        self._proficiency = QLineEdit()
-        current_prof = (
-            proficiency_override
-            if proficiency_override is not None
-            else lang.get("proficiency_level", "")
-        )
-        self._proficiency.setText(current_prof)
-        self._proficiency.setPlaceholderText(
-            "e.g. Native, Full Professional Proficiency"
-        )
-        self._proficiency.setStyleSheet(
-            "QLineEdit { background: #141618; border: 1px solid #89b4fa;"
-            " border-radius: 4px; padding: 4px 8px; color: #cdd6f4; }"
-        )
-        self._proficiency.textChanged.connect(self.changed)
-        root.addWidget(self._proficiency, 1)
-
-        # Remove button
-        rm = small_danger_btn()
-        rm.clicked.connect(lambda: self.removed.emit(self))
-        root.addWidget(rm)
-
-    def get_data(self) -> dict:
-        """Return current data with proficiency."""
-        return {
-            "id": self._original.get("id"),
-            "name": self._original.get("name", ""),
-            "proficiency_level": self._proficiency.text().strip(),
-        }
-
-
-class _LanguagesContent(QWidget):
-    """Editable language list with picker for existing languages only."""
-
-    changed = Signal()
-
-    def __init__(
-        self,
-        languages: list[dict],
-        included_languages: list[dict] | None,
-        all_languages: list[dict],
-        parent=None,
-    ):
-        super().__init__(parent)
-        self._all = all_languages
-        self._rows: list[_LanguageRow] = []
-
-        root = QVBoxLayout(self)
-        root.setContentsMargins(0, 0, 0, 0)
-        root.setSpacing(4)
-
-        self._rows_layout = QVBoxLayout()
-        self._rows_layout.setContentsMargins(0, 0, 0, 0)
-        self._rows_layout.setSpacing(4)
-        root.addLayout(self._rows_layout)
-
-        add_btn = flat_link_btn("+ Add language")
-        add_btn.clicked.connect(self._add_picker)
-        root.addWidget(add_btn)
-
-        # Build lookup of all available languages
-        all_lang_map = {l["id"]: l for l in all_languages}
-
-        # Populate with included languages
-        if included_languages:
-            for lang_data in included_languages:
-                lang_id = lang_data.get("id")
-                if lang_id and lang_id in all_lang_map:
-                    original = all_lang_map[lang_id]
-                    self._add_row(
-                        original,
-                        proficiency_override=lang_data.get("proficiency_level"),
-                    )
-        elif languages:
-            # Fallback: use provided languages directly
-            for lang in languages:
-                self._add_row(lang)
-
-    def _add_row(self, lang: dict, proficiency_override: str | None = None):
-        """Add a language row."""
-        row = _LanguageRow(lang, proficiency_override)
-        row.removed.connect(self._remove_row)
-        row.moved_up.connect(self._move_up)
-        row.moved_down.connect(self._move_down)
-        row.changed.connect(self.changed)
-        self._rows.append(row)
-        self._rows_layout.addWidget(row)
-        self.changed.emit()
-
-    def _remove_row(self, row: _LanguageRow):
-        """Remove a language row."""
-        if row in self._rows:
-            self._rows.remove(row)
-            self._rows_layout.removeWidget(row)
-            row.deleteLater()
-            self.changed.emit()
-
-    def _move_up(self, row: _LanguageRow):
-        """Move row up one position."""
-        idx = self._rows.index(row)
-        if idx > 0:
-            self._rows[idx], self._rows[idx - 1] = self._rows[idx - 1], self._rows[idx]
-            _reorder_layout(self._rows_layout, self._rows)
-            self.changed.emit()
-
-    def _move_down(self, row: _LanguageRow):
-        """Move row down one position."""
-        idx = self._rows.index(row)
-        if idx < len(self._rows) - 1:
-            self._rows[idx], self._rows[idx + 1] = self._rows[idx + 1], self._rows[idx]
-            _reorder_layout(self._rows_layout, self._rows)
-            self.changed.emit()
-
-    def _add_picker(self):
-        """Show picker to add an existing language not already included."""
-        current_ids = {r.item_id for r in self._rows}
-        avail = [(l["id"], l["name"]) for l in self._all if l["id"] not in current_ids]
-        if not avail:
-            QMessageBox.information(
-                self.window(),
-                "Nothing to add",
-                "All languages from your profile are already included.",
-            )
-            return
-        dlg = _PickerDialog("Add Language", avail, self)
-        if dlg.exec() == QDialog.DialogCode.Accepted:
-            lang_id = dlg.selected_id()
-            if lang_id:
-                lang = next(l for l in self._all if l["id"] == lang_id)
-                self._add_row(lang)
-
-    def included_languages(self) -> list[dict]:
-        """Return list of language data for serialization."""
-        return [row.get_data() for row in self._rows]
-
-
-class _KeywordsContent(QWidget):
-    changed = Signal()
-
-    def __init__(self, all_keywords: list[dict], initial_ids: list[int], parent=None):
-        super().__init__(parent)
-        self._all_kw = all_keywords
-        self._active_ids = list(initial_ids)
-
-        root = QVBoxLayout(self)
-        root.setContentsMargins(0, 4, 0, 0)
-        root.setSpacing(4)
-
-        # picker combo at the top — consistent with other keyword views
-        pick_row = QHBoxLayout()
-        self._combo = QComboBox()
-        self._combo.setFixedWidth(220)
-        self._combo.currentIndexChanged.connect(self._on_pick)
-        pick_row.addWidget(self._combo)
-        pick_row.addStretch()
-        root.addLayout(pick_row)
-
-        self._list = QListWidget()
-        self._list.setFlow(QListWidget.Flow.LeftToRight)
-        self._list.setWrapping(True)
-        self._list.setResizeMode(QListWidget.ResizeMode.Adjust)
-        self._list.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
-        self._list.setVerticalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
-        self._list.setSpacing(4)
-        self._list.setStyleSheet("""
-            QListWidget {
-                background: transparent;
-                border: none;
-            }
-            QListWidget::item {
-                background: #313244;
-                color: #cdd6f4;
-                border-radius: 10px;
-                padding: 4px 12px;
-            }
-            QListWidget::item:hover {
-                background: #f38ba8;
-                color: #1e1e2e;
-            }
-        """)
-        self._list.itemClicked.connect(self._on_chip_clicked)
-        root.addWidget(self._list)
-
-        for kw_id in self._active_ids:
-            kw = next((k for k in all_keywords if k["id"] == kw_id), None)
-            if kw:
-                self._add_chip(kw)
-
-        self._refresh_combo()
-        self._relax_height()
-
-    def _refresh_combo(self):
-        self._combo.blockSignals(True)
-        self._combo.clear()
-        self._combo.addItem("— add keyword —", userData=None)
-        for kw in sorted(self._all_kw, key=lambda k: k["name"]):
-            if kw["id"] not in self._active_ids:
-                self._combo.addItem(kw["name"], userData=kw["id"])
-        self._combo.blockSignals(False)
-
-    def _on_pick(self, index: int):
-        kid = self._combo.itemData(index)
-        if kid is None:
-            return
-        self._active_ids.append(kid)
-        kw = next(k for k in self._all_kw if k["id"] == kid)
-        self._add_chip(kw)
-        self._refresh_combo()
-        self._combo.setCurrentIndex(0)
-        self.changed.emit()
-
-    def _add_chip(self, kw: dict):
-        item = QListWidgetItem(f"{kw['name']}  ×")
-        item.setData(Qt.ItemDataRole.UserRole, kw["id"])
-        self._list.addItem(item)
-        self._relax_height()
-
-    def _on_chip_clicked(self, item: QListWidgetItem):
-        kw_id = item.data(Qt.ItemDataRole.UserRole)
-        if kw_id in self._active_ids:
-            self._active_ids.remove(kw_id)
-        self._list.takeItem(self._list.row(item))
-        self._refresh_combo()
-        self._relax_height()
-        self.changed.emit()
-
-    def _relax_height(self):
-        count = self._list.count()
-        row_h = self._list.sizeHintForRow(0) if count > 0 else 36
-        self._list.setFixedHeight(
-            row_h + 4 if count == 0 else self._list.sizeHint().height()
-        )
-
-    def _remove(self, kw_id: int):
-        if kw_id in self._active_ids:
-            self._active_ids.remove(kw_id)
-        for i in range(self._list.count()):
-            if self._list.item(i).data(Qt.ItemDataRole.UserRole) == kw_id:
-                self._list.takeItem(i)
-                break
-        self._refresh_combo()
-        self._relax_height()
-
-    def active_ids(self) -> list[int]:
-        return self._active_ids
-
-
-# ── section row ───────────────────────────────────────────────────────
-
-
-class SectionRow(QWidget):
-    toggled = Signal()
-    move_up = Signal()
-    move_down = Signal()
-
-    def __init__(self, key: str, enabled: bool, content_widget: QWidget, parent=None):
-        super().__init__(parent)
-        self.key = key
-        self._content_widget = content_widget
-
-        root = QVBoxLayout(self)
-        root.setContentsMargins(0, 0, 0, 2)
-        root.setSpacing(0)
-
-        hdr = QWidget()
-        hdr.setStyleSheet(
-            "QWidget { background: #1e1e2e; border: 1px solid #313244; border-radius: 4px; }"
-        )
-        hl = QHBoxLayout(hdr)
-        hl.setContentsMargins(8, 6, 10, 6)
-        hl.setSpacing(6)
-
-        for arrow, sig in [("▲", self.move_up), ("▼", self.move_down)]:
-            btn = QPushButton(arrow)
-            btn.setFixedSize(48, 48)
-            btn.setStyleSheet(
-                "QPushButton { font-size: 22px; color: #89b4fa;"
-                " background-color: #313244; border-radius: 6px; border: none;"
-                " min-height: 0; min-width: 0; }"
-                "QPushButton:hover { background-color: #45475a; }"
-            )
-            btn.clicked.connect(sig)
-            hl.addWidget(btn)
-
-        lbl = QLabel(SECTION_LABELS.get(key, key))
-        lbl.setStyleSheet("font-size: 20px; color: #cdd6f4;")
-        hl.addWidget(lbl, 1)
-
-        self.checkbox = check_box()
-        self.checkbox.setChecked(enabled)
-        self.checkbox.setStyleSheet("QCheckBox { border: none; }")
-        hl.addWidget(self.checkbox)
-
-        self._expand_btn = QPushButton("▶ Edit")
-        self._expand_btn.setFlat(True)
-        self._expand_btn.clicked.connect(self._toggle)
-        hl.addWidget(self._expand_btn)
-
-        self._body = QFrame()
-        self._body.setStyleSheet(
-            "QFrame { background: #181825; border: 1px solid #313244;"
-            " border-top: none; border-radius: 0 0 4px 4px; }"
-        )
-        bl = QVBoxLayout(self._body)
-        bl.setContentsMargins(12, 10, 12, 10)
-        bl.setSpacing(6)
-        bl.addWidget(content_widget)
-        self._body.setVisible(False)
-
-        root.addWidget(hdr)
-        root.addWidget(self._body)
-
-        # wire checkbox after all widgets are constructed
-        self.checkbox.stateChanged.connect(self.toggled)
-        self.checkbox.stateChanged.connect(self._on_check_changed)
-        self._on_check_changed()  # apply initial style
-
-    def _toggle(self):
-        if not self.checkbox.isChecked():
-            return
-        _toggle_expand(self._expand_btn, self._body, "▼ Edit", "▶ Edit")
-
-    def _on_check_changed(self):
-        enabled = self.checkbox.isChecked()
-        if not enabled and self._body.isVisible():
-            self._body.setVisible(False)
-            self._expand_btn.setText("▶ Edit")
-        color = "#89b4fa" if enabled else "#45475a"
-        hover = "#74c7ec" if enabled else "#45475a"
-        self._expand_btn.setStyleSheet(
-            f"QPushButton {{ color: {color}; font-size: 20px; padding: 0 6px;"
-            f" background: transparent; border: none; min-height: 0; }}"
-            f"QPushButton:hover {{ color: {hover}; }}"
-        )
-
-    def is_enabled(self) -> bool:
-        return self.checkbox.isChecked()
-
-
-# ── section list ──────────────────────────────────────────────────────
-
-
-class SectionList(QWidget):
-    order_changed = Signal()
-    toggle_changed = Signal()
-
-    def __init__(self, parent=None):
-        super().__init__(parent)
-        self._rows: list[SectionRow] = []
-        self._layout = QVBoxLayout(self)
-        self._layout.setContentsMargins(0, 0, 0, 0)
-        self._layout.setSpacing(4)
-        self._layout.addStretch()
-
-    def add_section(self, row: SectionRow):
-        row.toggled.connect(self.toggle_changed)
-        row.move_up.connect(lambda r=row: self._move(r, -1))
-        row.move_down.connect(lambda r=row: self._move(r, +1))
-        self._rows.append(row)
-        self._layout.insertWidget(self._layout.count() - 1, row)
-
-    def _move(self, row: SectionRow, delta: int):
-        idx = self._rows.index(row)
-        new = idx + delta
-        if new < 0 or new >= len(self._rows):
-            return
-        self._rows[idx], self._rows[new] = self._rows[new], self._rows[idx]
-        _reorder_layout(self._layout, self._rows)
-        self.order_changed.emit()
-
-    def get_order(self) -> list[str]:
-        return [r.key for r in self._rows]
-
-    def get_enabled(self) -> dict[str, bool]:
-        return {r.key: r.is_enabled() for r in self._rows}
-
-    def get_content(self, key: str) -> QWidget | None:
-        for row in self._rows:
-            if row.key == key:
-                return row._content_widget
-        return None
-
-
 # ── step 2 ────────────────────────────────────────────────────────────
 
 
 class StepPreview(QWidget):
     back_requested = Signal()
     saved = Signal(int)
+    library_changed = Signal()  # a "Save to library" changed library rows
 
     def __init__(
         self,
@@ -1479,18 +107,10 @@ class StepPreview(QWidget):
         # Render scheduling (see COALESCE_MS / SAVE_IDLE_MS)
         self._render_in_flight: bool = False
         self._dirty: bool = False
-        self._unsaved_state: dict | None = None  # last rendered, not yet saved
+        self._unsaved_main: str | None = None  # last rendered main, not yet saved
 
-        self._bullet_overrides: dict[int, str] = {}
-        self._app: dict | None = None
-        if application_id:
-            self._bullet_overrides = db.get_bullet_overrides(application_id)
-            self._app = db.get_application(application_id)
-
-        self._resume_data = db.get_resume_data(job_data["profile_id"])
-        self._all_kw = db.get_keywords()
-        self._all_profiles = db.get_profiles()
-        self._profile_kw_ids = {k["id"] for k in self._resume_data["profile_keywords"]}
+        self._doc: dict = self._load_doc()
+        self._ctx = EditorContext(self._doc, self._on_change, self._promote)
 
         self._render_timer = QTimer(self)
         self._render_timer.setSingleShot(True)
@@ -1505,11 +125,64 @@ class StepPreview(QWidget):
         self._build_ui()
         self._on_change()
 
+    def _load_doc(self) -> dict:
+        """The saved document; a new one only when there is none yet."""
+        if self.application_id:
+            app = self.db.get_application(self.application_id)
+            if app and app.get("resume_doc"):
+                return resume_doc.load(app["resume_doc"])
+        return resume_doc.build(
+            self.db, self.job_data.get("profile_id"), self.job_data.get("extra_kw_ids") or []
+        )
+
+    @property
+    def doc(self) -> dict:
+        return self._doc
+
+    # ── UI ────────────────────────────────────────────────────────────
+
     def _build_ui(self):
         root = QVBoxLayout(self)
         root.setContentsMargins(0, 0, 0, 0)
         root.setSpacing(0)
+        root.addWidget(self._build_header())
 
+        splitter = QSplitter(Qt.Orientation.Horizontal)
+        splitter.setChildrenCollapsible(False)
+
+        left_inner = QWidget()
+        ll = QVBoxLayout(left_inner)
+        ll.setContentsMargins(12, 12, 12, 12)
+        ll.setSpacing(8)
+        hint = QLabel("▲▼ reorder  ·  ✓ enable section  ·  ▶ Edit to expand"
+                      "  ·  ↺ reset  ·  ⤴ save to library")
+        hint.setStyleSheet("color: #585b70; font-size: 16px;")
+        ll.addWidget(hint)
+        self._section_list = SectionList()
+        self._section_list.order_changed.connect(self._on_order_changed)
+        self._section_list.toggle_changed.connect(self._on_change)
+        self._populate_sections()
+        ll.addWidget(self._section_list, 1)
+
+        left_scroll = QScrollArea()
+        left_scroll.setWidgetResizable(True)
+        left_scroll.setWidget(left_inner)
+        left_scroll.setFrameShape(QFrame.Shape.NoFrame)
+        # Scroll horizontally when the pane is narrow instead of forcing the
+        # editor content's (large, 2.5x-scaled) minimum width onto the window.
+        left_scroll.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAsNeeded)
+        # Modest per-pane minimums so setChildrenCollapsible(False) pins the
+        # splitter to a small floor rather than the panes' content minimums.
+        left_scroll.setMinimumWidth(320)
+
+        self._preview = PdfPreviewWidget()
+        self._preview.setMinimumWidth(280)
+        splitter.addWidget(left_scroll)
+        splitter.addWidget(self._preview)
+        splitter.setSizes([600, 400])
+        root.addWidget(splitter, 1)
+
+    def _build_header(self) -> QWidget:
         top = QWidget()
         top.setStyleSheet("background: #1e1e2e; border-bottom: 1px solid #313244;")
         top.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Fixed)
@@ -1526,14 +199,17 @@ class StepPreview(QWidget):
             f"<b>{self.job_data['position_name']}</b> @ {self.job_data['company_name']}"
         )
         title.setStyleSheet("font-size: 20px; color: #cdd6f4;")
-        # Header labels clip instead of widening the window (long company
-        # names, long status messages).
+        # Header labels clip instead of widening the window.
         title.setMinimumWidth(1)
 
         self._status_lbl = QLabel("Ready")
         self._status_lbl.setStyleSheet("color: #a6adc8; font-size: 16px;")
         self._status_lbl.setMinimumWidth(1)
 
+        refresh_btn = QPushButton("↻ Refresh from library")
+        refresh_btn.setToolTip("Add new library data to the pickers and take library "
+                               "changes into this resume")
+        refresh_btn.clicked.connect(self._refresh_from_library)
         save_btn = primary_btn("Save Application")
         dl_btn = primary_btn("↓ Download PDF")
         save_btn.clicked.connect(lambda: self._save())
@@ -1545,367 +221,60 @@ class StepPreview(QWidget):
         tl.addStretch()
         tl.addWidget(self._status_lbl)
         tl.addSpacing(4)
+        tl.addWidget(refresh_btn)
         tl.addWidget(save_btn)
         tl.addWidget(dl_btn)
-        root.addWidget(top)
+        return top
 
-        splitter = QSplitter(Qt.Orientation.Horizontal)
-        splitter.setChildrenCollapsible(False)
+    def _populate_sections(self) -> None:
+        """One SectionRow per known section of main, in resume order."""
+        for section in self._doc["main"]["sections"]:
+            kind = REGISTRY.get(section.get("kind"))
+            editor = EDITORS.get(section.get("kind"))
+            if kind is None or editor is None:
+                continue  # unknown kinds round-trip untouched
+            self._section_list.add_section(
+                SectionRow(section, kind.label, editor(section, self._ctx))
+            )
 
-        left_inner = QWidget()
-        ll = QVBoxLayout(left_inner)
-        ll.setContentsMargins(12, 12, 12, 12)
-        ll.setSpacing(8)
-        hint = QLabel("▲▼ reorder  ·  ✓ enable section  ·  ▶ Edit to expand")
-        hint.setStyleSheet("color: #585b70; font-size: 16px;")
-        ll.addWidget(hint)
-        self._section_list = SectionList()
-        self._section_list.order_changed.connect(self._on_change)
-        self._section_list.toggle_changed.connect(self._on_change)
+    def _rebuild_sections(self) -> None:
+        expanded = {r.key for r in self._section_list.rows() if r.is_expanded()}
+        self._section_list.clear()
         self._populate_sections()
-        ll.addWidget(self._section_list, 1)
+        for row in self._section_list.rows():
+            if row.key in expanded:
+                row.expand()
 
-        left_scroll = QScrollArea()
-        left_scroll.setWidgetResizable(True)
-        left_scroll.setWidget(left_inner)
-        left_scroll.setFrameShape(QFrame.Shape.NoFrame)
-        # Allow horizontal scrolling when the pane is narrow instead of forcing the
-        # editor content's (large, 2.5x-scaled) minimum width onto the window. With
-        # ScrollBarAlwaysOff the content min width became an un-shrinkable floor that
-        # pushed the whole window wider than a laptop screen.
-        left_scroll.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAsNeeded)
-        # Modest per-pane minimums so setChildrenCollapsible(False) pins the splitter
-        # to a small floor (≈ nav 240 + 320 + 280 ≈ 840px total) rather than to the
-        # panes' natural content minimums.
-        left_scroll.setMinimumWidth(320)
+    def _on_order_changed(self) -> None:
+        rows = [r.section for r in self._section_list.rows()]
+        shown = {id(s) for s in rows}
+        rest = [s for s in self._doc["main"]["sections"] if id(s) not in shown]
+        self._doc["main"]["sections"][:] = rows + rest
+        self._on_change()
 
-        self._preview = PdfPreviewWidget()
-        self._preview.setMinimumWidth(280)
-        splitter.addWidget(left_scroll)
-        splitter.addWidget(self._preview)
-        splitter.setSizes([600, 400])
-        root.addWidget(splitter, 1)
-
-    def _populate_sections(self):
-        app = self._app
-
-        if app and app.get("section_order"):
-            order = json.loads(app["section_order"])
-            enabled = {
-                k: bool(v) for k, v in json.loads(app["sections_enabled"]).items()
-            }
-        else:
-            ps = self._resume_data.get("profile_settings")
-            if ps and ps.get("section_order"):
-                order = json.loads(ps["section_order"])
-                enabled = {
-                    k: bool(v) for k, v in json.loads(ps["sections_enabled"]).items()
-                }
-            else:
-                s = self._resume_data["settings"]
-                order = json.loads(s["section_order"])
-                enabled = {
-                    k: bool(v) for k, v in json.loads(s["sections_enabled"]).items()
-                }
-
-        inc_exp = (
-            json.loads(app["included_experiences"])
-            if app and app.get("included_experiences")
-            else None
-        )
-        inc_edu = (
-            json.loads(app["included_education"])
-            if app and app.get("included_education")
-            else None
-        )
-        inc_prj = (
-            json.loads(app["included_projects"])
-            if app and app.get("included_projects")
-            else None
-        )
-        inc_lang = (
-            json.loads(app["included_languages"])
-            if app and app.get("included_languages")
-            else None
-        )
-        inc_bullets = (
-            {int(k): v for k, v in json.loads(app["included_bullets"]).items()}
-            if app and app.get("included_bullets")
-            else None
-        )
-        edu_overrides = (
-            {int(k): v for k, v in json.loads(app["education_overrides"]).items()}
-            if app and app.get("education_overrides")
-            else None
-        )
-        exp_overrides = (
-            {int(k): v for k, v in json.loads(app["experience_overrides"]).items()}
-            if app and app.get("experience_overrides")
-            else None
-        )
-        sum_text = app.get("summary_text_override") if app else None
-        extra = (
-            json.loads(app["extra_keywords"])
-            if app and app.get("extra_keywords")
-            else self.job_data.get("extra_kw_ids", [])
-        )
-        kw_list = (
-            json.loads(app["keyword_list"]) if app and app.get("keyword_list") else None
-        )
-
-        saved_contact = (
-            json.loads(app["contact_override"])
-            if app and app.get("contact_override")
-            else None
-        )
-        saved_websites = (
-            json.loads(app["websites_override"])
-            if app and app.get("websites_override")
-            else None
-        )
-
-        # Ensure all sections from SECTION_LABELS are in the order (for backwards compatibility)
-        # Add any missing sections (like "languages" for older databases) to the end
-        for key in SECTION_LABELS:
-            if key not in order and key != "custom":
-                order.append(key)
-                enabled[key] = True  # Enable by default
-
-        for key in order:
-            if key == "custom":
-                continue
-            content = self._make_content(
-                key,
-                self._resume_data,
-                inc_exp,
-                inc_edu,
-                inc_prj,
-                inc_lang,
-                None,
-                extra,
-                saved_contact,
-                saved_websites,
-                sum_text,
-                kw_list,
-                inc_bullets,
-                edu_overrides,
-                exp_overrides,
-            )
-            if content is None:
-                continue
-            row = SectionRow(key, enabled.get(key, True), content)
-            self._section_list.add_section(row)
-
-    def _make_content(
-        self,
-        key,
-        data,
-        inc_exp,
-        inc_edu,
-        inc_prj,
-        inc_lang,
-        sel_sum,
-        extra_kw_ids,
-        saved_contact=None,
-        saved_websites=None,
-        saved_sum_text=None,
-        saved_kw_list=None,
-        inc_bullets=None,
-        edu_overrides=None,
-        exp_overrides=None,
-    ):
-        if key == "contact":
-            contact = (
-                saved_contact
-                if saved_contact is not None
-                else (data.get("contact") or {})
-            )
-            websites = (
-                saved_websites
-                if saved_websites is not None
-                else (data.get("websites") or [])
-            )
-            all_websites = data.get("websites") or []
-            w = _ContactContent(contact, websites, all_websites)
-            w.changed.connect(self._on_change)
-            return w
-        if key == "summary":
-            w = _SummaryContent(
-                self._all_profiles,
-                self.job_data["profile_id"],
-                saved_sum_text,
-            )
-            w.changed.connect(self._on_change)
-            return w
-        if key == "experience":
-            all_experiences = data.get("experiences") or []
-            # When included_experiences is set, only show those selected experiences
-            # This handles the case when profile is NULL (deleted) and get_resume_data
-            # returns all experiences - we still want to respect the user's selection
-            if inc_exp is not None:
-                exp_map = {e["id"]: e for e in all_experiences}
-                selected_experiences = [
-                    exp_map[eid] for eid in inc_exp if eid in exp_map
-                ]
-            else:
-                selected_experiences = all_experiences
-            w = _ExperienceContent(
-                selected_experiences,
-                inc_exp,
-                self._bullet_overrides,
-                inc_bullets,
-                exp_overrides,
-            )
-            w.changed.connect(self._on_change)
-            return w
-        if key == "education":
-            all_education = data.get("education") or []
-            if inc_edu is not None:
-                edu_map = {e["id"]: e for e in all_education}
-                selected_education = [edu_map[eid] for eid in inc_edu if eid in edu_map]
-            else:
-                selected_education = all_education
-            w = _EducationContent(selected_education, inc_edu, edu_overrides)
-            w.changed.connect(self._on_change)
-            return w
-        if key == "languages":
-            all_languages = self.db.get_languages()
-            w = _LanguagesContent(
-                data.get("languages") or [],
-                inc_lang,
-                all_languages,
-            )
-            w.changed.connect(self._on_change)
-            return w
-        if key == "projects":
-            all_projects = data.get("projects") or []
-            if inc_prj is not None:
-                prj_map = {p["id"]: p for p in all_projects}
-                selected_projects = [prj_map[pid] for pid in inc_prj if pid in prj_map]
-            else:
-                selected_projects = all_projects
-            w = _ProjectsContent(selected_projects, inc_prj)
-            w.changed.connect(self._on_change)
-            return w
-        if key == "keywords":
-            if saved_kw_list is not None:
-                initial_ids = saved_kw_list
-            else:
-                seen = set()
-                initial_ids = []
-                for i in list(self._profile_kw_ids) + (extra_kw_ids or []):
-                    if i not in seen:
-                        seen.add(i)
-                        initial_ids.append(i)
-            w = _KeywordsContent(self._all_kw, initial_ids)
-            w.changed.connect(self._on_change)
-            return w
-        return None
+    # ── render scheduling ─────────────────────────────────────────────
 
     def _on_change(self):
-        """Called on any section change. Renders as soon as no render is in flight."""
+        """Called on any edit. Renders as soon as no render is in flight."""
         trace.mark("key", busy=self._render_in_flight)
         self._dirty = True
         self._status_lbl.setText("Updating...")
         if not self._render_in_flight and not self._render_timer.isActive():
             self._render_timer.start()
 
-    def _get_state(self) -> dict:
-        exp_c = self._section_list.get_content("experience")
-        edu_c = self._section_list.get_content("education")
-        prj_c = self._section_list.get_content("projects")
-        lang_c = self._section_list.get_content("languages")
-        kw_c = self._section_list.get_content("keywords")
-        sum_c = self._section_list.get_content("summary")
-        con_c = self._section_list.get_content("contact")
-
-        contact_override, websites_override = (
-            con_c.get_data() if isinstance(con_c, _ContactContent) else (None, None)
-        )
-
-        bullet_overrides: dict[int, str] = {}
-        included_bullets_map: dict[int, list[int]] = {}
-        experience_overrides: dict[int, dict] = {}
-        if isinstance(exp_c, _ExperienceContent):
-            bullet_overrides, experience_overrides = exp_c.get_overrides()
-            for item in exp_c._sublist._items:
-                if isinstance(item, _ExperienceItem):
-                    included_bullets_map[item.item_id] = (
-                        item._bullet_list.get_included_ids()
-                    )
-
-        return dict(
-            section_order=self._section_list.get_order(),
-            sections_enabled=self._section_list.get_enabled(),
-            bullet_overrides=bullet_overrides,
-            included_bullets_map=included_bullets_map,
-            experience_overrides=experience_overrides,
-            included_experiences=exp_c.included_ids()
-            if isinstance(exp_c, _ExperienceContent)
-            else None,
-            included_education=edu_c.included_ids()
-            if isinstance(edu_c, _EducationContent)
-            else None,
-            education_overrides=edu_c.get_overrides()
-            if isinstance(edu_c, _EducationContent)
-            else {},
-            included_projects=prj_c.included_ids()
-            if isinstance(prj_c, _ProjectsContent)
-            else None,
-            project_text_overrides=prj_c.get_text_overrides()
-            if isinstance(prj_c, _ProjectsContent)
-            else {},
-            project_name_overrides=prj_c.get_name_overrides()
-            if isinstance(prj_c, _ProjectsContent)
-            else {},
-            included_languages=lang_c.included_languages()
-            if isinstance(lang_c, _LanguagesContent)
-            else None,
-            keyword_ids=kw_c.active_ids()
-            if isinstance(kw_c, _KeywordsContent)
-            else list(self._profile_kw_ids),
-            contact_override=contact_override,
-            websites_override=websites_override,
-            summary_text_override=sum_c.get_text_override()
-            if isinstance(sum_c, _SummaryContent)
-            else None,
-        )
-
     def _regenerate(self):
-        from resume.generator import generate_resume_pdf_for_app
-
         self._dirty = False
         self._render_in_flight = True
         self._regen_token += 1
         token = self._regen_token
         trace.mark("render_start", token)
         with trace.span("get_state", token):
-            s = self._get_state()
-        task = _Task(
-            generate_resume_pdf_for_app,
-            self.db_path,
-            self.job_data["profile_id"],
-            s["keyword_ids"],
-            s["section_order"],
-            s["sections_enabled"],
-            s["bullet_overrides"],
-            s["included_bullets_map"],
-            s["included_experiences"],
-            s["included_education"],
-            s["included_projects"],
-            s["included_languages"],
-            s["experience_overrides"],
-            s["education_overrides"],
-            s["project_text_overrides"],
-            s["project_name_overrides"],
-            s["contact_override"],
-            s["websites_override"],
-            s["summary_text_override"],
-        )
+            main_json = json.dumps(self._doc["main"], ensure_ascii=False)
+        task = _Task(render_main, main_json)
         task.perf_token = token
         self._active_tasks.add(task)
         task.sigs.done.connect(
-            lambda pdf, t=token, tk=task, st=s: self._on_regen_done(pdf, t, tk, st)
+            lambda pdf, t=token, tk=task, m=main_json: self._on_regen_done(pdf, t, tk, m)
         )
         task.sigs.error.connect(lambda msg, tk=task: self._on_regen_error(msg, tk))
         QThreadPool.globalInstance().start(task)
@@ -1915,30 +284,32 @@ class StepPreview(QWidget):
         if self._dirty:
             self._render_timer.start()
 
-    def _on_regen_done(self, pdf_bytes: bytes, token: int, task, state: dict):
-        """PDF success - update preview; schedule a save of the rendered state."""
+    def _on_regen_done(self, pdf_bytes: bytes, token: int, task, main_json: str):
+        """PDF success: update the preview; schedule a save of what rendered."""
         trace.mark("ui_recv", token)
         self._active_tasks.discard(task)
         self._pdf_bytes = pdf_bytes
         self._preview.load_bytes(pdf_bytes, perf_token=token)
         # Only states that rendered successfully are saved (last good state).
-        self._unsaved_state = state
+        self._unsaved_main = main_json
         self._save_timer.start()
         self._status_lbl.setText("Updating..." if self._dirty else "Preview updated")
         self._render_next_if_dirty()
 
     def _on_regen_error(self, msg: str, task):
-        """PDF failed - keep the last good preview and state, show the error."""
+        """PDF failed: keep the last good preview and state, show the error."""
         self._active_tasks.discard(task)
         self._status_lbl.setText(f"Error: {msg}")
         self._render_next_if_dirty()
 
+    # ── save ──────────────────────────────────────────────────────────
+
     def _flush_pending_save(self) -> None:
         """Save the last successfully rendered state, if not saved yet."""
         self._save_timer.stop()
-        if self._unsaved_state is not None:
-            state, self._unsaved_state = self._unsaved_state, None
-            self._save(state)
+        if self._unsaved_main is not None:
+            main_json, self._unsaved_main = self._unsaved_main, None
+            self._save(main_json)
 
     def _on_back(self) -> None:
         self._flush_pending_save()
@@ -1949,83 +320,40 @@ class StepPreview(QWidget):
         self._flush_pending_save()
         super().hideEvent(event)
 
-    def _save(self, state: dict | None = None):
-        """Save to DB: ``state`` (a rendered snapshot), or the current editor state."""
-        if state is None:  # explicit Save button: supersedes any pending save
+    def _save(self, main_json: str | None = None):
+        """Save ``main_json`` (a rendered main) or, from the Save button, the
+        current document; the explicit save supersedes any pending one."""
+        if main_json is None:
             self._save_timer.stop()
-            self._unsaved_state = None
+            self._unsaved_main = None
+            doc_json = resume_doc.dumps(self._doc)
+        else:
+            doc_json = resume_doc.dumps({**self._doc, "main": json.loads(main_json)})
         try:
             with trace.span("save", self._regen_token):
-                self._do_save(state)
+                self._do_save(doc_json)
         except Exception as e:
             self._status_lbl.setText(f"Save failed: {e}")
 
-    def _do_save(self, s: dict | None = None):
-        """Perform the actual database save within a transaction."""
-        if s is None:
-            s = self._get_state()
-        jd = self.job_data
-
-        # Group all writes so a mid-save failure rolls back cleanly.
-        with self.db.transaction():
-            self.application_id = self.db.upsert_application(
-                profile_id=jd["profile_id"],
+    def _do_save(self, doc_json: str) -> None:
+        """One statement: the document (an application is created if needed)."""
+        if self.application_id is None:
+            jd = self.job_data
+            self.application_id = self.db.create_application(
+                profile_id=jd.get("profile_id"),
                 status_id=jd.get("status_id", 1),
                 position_name=jd["position_name"],
                 company_name=jd["company_name"],
-                date_applied=jd.get("date_applied", ""),
-                extra_keywords=json.dumps(s["keyword_ids"]),
-                section_order=json.dumps(s["section_order"]),
-                sections_enabled=json.dumps(
-                    {k: int(v) for k, v in s["sections_enabled"].items()}
-                ),
-                summary_text_override=s["summary_text_override"],
-                contact_override=json.dumps(s["contact_override"])
-                if s["contact_override"]
-                else None,
-                websites_override=json.dumps(s["websites_override"])
-                if s["websites_override"] is not None
-                else None,
-                included_experiences=json.dumps(s["included_experiences"])
-                if s["included_experiences"] is not None
-                else None,
-                included_education=json.dumps(s["included_education"])
-                if s["included_education"] is not None
-                else None,
-                included_projects=json.dumps(s["included_projects"])
-                if s["included_projects"] is not None
-                else None,
-                included_languages=json.dumps(s["included_languages"])
-                if s["included_languages"] is not None
-                else None,
-                included_bullets=json.dumps(s["included_bullets_map"])
-                if s["included_bullets_map"] is not None
-                else None,
-                education_overrides=json.dumps(
-                    {str(k): v for k, v in s["education_overrides"].items()}
-                )
-                if s["education_overrides"]
-                else None,
-                experience_overrides=json.dumps(
-                    {str(k): v for k, v in s["experience_overrides"].items()}
-                )
-                if s["experience_overrides"]
-                else None,
+                resume_doc=doc_json,
+                date_applied=jd.get("date_applied"),
                 job_posting_url=jd.get("job_posting_url"),
-                job_posting_description=jd.get("job_posting_description"),
-                id=self.application_id,
             )
-            # save the full explicit keyword list so reopening uses it directly
-            self.db.execute(
-                "UPDATE job_application SET keyword_list=? WHERE id=?",
-                (json.dumps(s["keyword_ids"]), self.application_id),
-            )
-            self.db.clear_bullet_overrides(self.application_id)
-            for bp_id, text in s["bullet_overrides"].items():
-                self.db.set_bullet_override(self.application_id, bp_id, text)
-
+        else:
+            self.db.save_resume_doc(self.application_id, doc_json)
         self.saved.emit(self.application_id)
         self._status_lbl.setText("Saved")
+
+    # ── download ──────────────────────────────────────────────────────
 
     def _download(self):
         if not self._pdf_bytes or self._render_in_flight or self._dirty:
@@ -2049,9 +377,67 @@ class StepPreview(QWidget):
             QMessageBox.critical(self, "Download failed", str(e))
             return
         if self.application_id:
-            self.db.execute(
-                "UPDATE job_application SET resume_pdf_path=? WHERE id=?",
-                (str(out_path), self.application_id),
-            )
+            self.db.set_resume_pdf_path(self.application_id, str(out_path))
         self._status_lbl.setText("Downloaded")
         self._status_lbl.setToolTip(str(out_path))
+
+    # ── library: save to / refresh from ───────────────────────────────
+
+    def _confirm_promote(self, item_type: ItemType, node: dict, parent: dict | None
+                         ) -> bool | None:
+        """None: cancelled. Otherwise whether the library row must be re-created."""
+        label = item_type.label(node)
+        status = resume_doc.promote_check(self.db, item_type, node, parent, self._doc["origin"])
+        yes = QMessageBox.StandardButton.Yes
+        if status == "conflict":
+            answer = QMessageBox.question(
+                self, "Save to library",
+                f"{label}\n\nThis was changed in the library after this resume was "
+                "created. Overwrite the library version?")
+            return False if answer == yes else None
+        if status == "deleted":
+            if not item_type.can_recreate:
+                QMessageBox.information(self, "Save to library",
+                                        f"{label}\n\nThis was deleted from the library.")
+                return None
+            answer = QMessageBox.question(
+                self, "Save to library",
+                f"{label}\n\nThis was deleted from the library. Recreate it?")
+            return True if answer == yes else None
+        return False
+
+    def _promote(self, item_type: ItemType, node: dict, parent: dict | None) -> bool:
+        """Retroactive save of one item: library row + this document, atomically."""
+        recreate = self._confirm_promote(item_type, node, parent)
+        if recreate is None:
+            return False
+        # The promote writes the whole current document: no pending save needed.
+        self._save_timer.stop()
+        self._unsaved_main = None
+        try:
+            if self.application_id is None:
+                self._do_save(resume_doc.dumps(self._doc))
+            resume_doc.promote_item(self.db, self.application_id, self._doc,
+                                    item_type, node, parent, recreate=recreate)
+        except (ValueError, sqlite3.Error) as e:
+            QMessageBox.critical(self, "Save to library failed", str(e))
+            return False
+        self._status_lbl.setText("Saved to library")
+        self.library_changed.emit()
+        return True
+
+    def _refresh_from_library(self) -> None:
+        plan = resume_doc.refresh(self.db, self._doc)
+        keep: set[int] = set()
+        if plan.conflicts:
+            dialog = RefreshDialog(plan.conflicts, self)
+            if dialog.exec() != QDialog.DialogCode.Accepted:
+                return
+            keep = dialog.keep_mine()
+        resume_doc.apply_refresh(self._doc, plan, keep)
+        self._rebuild_sections()
+        self._on_change()
+        updated = len(plan.silent) + len(plan.conflicts) - len(keep)
+        self._status_lbl.setText(
+            f"Refreshed: {plan.added} new in pickers, {updated} updated, {len(keep)} kept"
+        )

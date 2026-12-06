@@ -27,8 +27,11 @@ python main.py
 ```bash
 uv run python tests/test_sync.py              # sync (no PySide6 needed)
 uv run python tests/test_clone.py             # application cloning
+uv run python tests/test_resume_doc.py        # resume document: loader, reset, promote, refresh, 1.0 migration
+uv run python tests/test_resume_doc_parity.py # new + migrated docs render the pre-1.0 view models (tests/golden/)
 uv run python tests/test_pdf_correctness.py   # PDF output, incl. margins
 uv run python tests/test_preview_scheduling.py  # preview render/save scheduling
+uv run python tests/test_entry_points.py      # wizard: new / open / clone, item controls, refresh
 ```
 
 ### Adding Tests (Recommended)
@@ -209,7 +212,8 @@ class _Signals(QObject):
 resumegen/
 ├── main.py              # Entry point, app initialization
 ├── db/
-│   └── database.py      # SQLite interface
+│   ├── database.py      # SQLite interface
+│   └── migrations/      # one-off migrations (m1_resume_doc: 0.x overrides → resume_doc)
 ├── ui/
 │   ├── ui.py           # Main window, navigation
 │   ├── widgets.py      # Reusable UI components
@@ -219,13 +223,17 @@ resumegen/
 │   │   ├── education.py
 │   │   └── ...
 │   └── wizard/          # Application wizard
+│       ├── step_preview.py   # editor: scheduling, save, download, refresh
+│       └── sections/         # one editor widget per section kind (+ _common, _controls)
 ├── resume/
-│   └── generator.py    # Resume PDF generation
+│   ├── doc.py          # resume document: build, load, promote, refresh
+│   ├── render.py       # main → view model → PDF (worker thread, no DB)
+│   └── sections/       # section-kind registry, one Qt-free module per kind
 ├── pdf/
-│   ├── typst_engine.py # context → PDF bytes via Typst
+│   ├── typst_engine.py # view model → PDF bytes via Typst; style_view() font stack
 │   └── display.py      # PDF preview
 ├── templates/
-│   ├── templates.py    # build_context(), format_date()
+│   ├── templates.py    # format_date()
 │   └── typst/          # Typst resume template (default.typ)
 └── requirements.txt
 ```
@@ -235,6 +243,10 @@ resumegen/
 ## Common Development Tasks
 
 ### Adding a New Database Column
+
+Resume content (anything an application tailors) belongs in the resume
+document, not in `job_application` columns: see "Adding a New Resume Section".
+Columns are for library data and job tracking.
 
 1. Add column to `SCHEMA_SQL` in `db/database.py`
 2. Add migration in `_migrate()` method
@@ -246,6 +258,40 @@ resumegen/
    client may pull (same major, minor >= local). The version is stamped into the
    DB file via `PRAGMA user_version` on connect and travels with the data.
 
+### The Resume Document
+
+Each application owns one JSON document in `job_application.resume_doc`
+(`resume/doc.py`):
+
+- `origin`: a snapshot of the whole library (plus style and date format), taken
+  when the application is created. It feeds the editor's "+ Add" pickers,
+  ↺ Reset and the "modified" check. Rows deleted from the library stay in it.
+- `main`: the tailored resume, an ordered list of typed sections
+  (`{"kind", "enabled", "items" | "data"}`). Items carry a `uid` and the
+  `origin_id` of their library row (`null` if created in the editor).
+
+The DB is read only when a document is built (new application), on
+"Refresh from library", and on "Save to library" (promote one item). Opening an
+application reads only its row. The editor writes into `main`. Each edit renders
+from `main` on a worker thread, and the whole document is saved (deferred) with
+`Database.save_resume_doc`. A clone copies the document verbatim.
+`doc.load()` upgrades by `doc_version` (add an upgrader to `_UPGRADERS` when the
+document shape changes), appends missing section kinds disabled, and keeps
+unknown kinds.
+
+### Adding a New Resume Section
+
+Code only: no column, no migration.
+
+1. `resume/sections/<kind>.py`: `snapshot`, `initial`, `to_view`, `items` and its
+   `ItemType`s (reset / diff / promote), exposed as `KIND`.
+2. `ui/wizard/sections/<kind>.py`: an editor built from `(section, ctx)` that
+   writes into the section dict and calls `ctx.changed()`.
+3. A block in `templates/typst/default.typ` (and its empty value in
+   `resume/render.py:_empty_view`).
+4. Register it in `resume/sections/__init__.py:REGISTRY` and
+   `ui/wizard/sections/__init__.py:EDITORS`.
+
 ### Adding a New UI View
 
 1. Create `ui/views/<view_name>.py` with QWidget subclass
@@ -256,8 +302,9 @@ resumegen/
 ### Modifying the Resume Template
 
 Edit `templates/typst/default.typ`. All data arrives as one JSON string in
-`sys.inputs.data`, built by `pdf/typst_engine.py:context_to_typst_data()` from
-`templates/templates.py:build_context()`. Insert values as data (`#x`, `[#x]`), never
+`sys.inputs.data`, built by `resume/render.py:view_model()` from the document's
+`main` (each section kind's `to_view`, plus `pdf/typst_engine.py:style_view()`).
+Insert values as data (`#x`, `[#x]`), never
 by building markup strings, so user text can't inject Typst markup. Page margins
 come from the `resume_template` settings and apply to every page; 0 mm is
 supported. Run `tests/test_pdf_correctness.py` after changes.
@@ -274,7 +321,7 @@ Key tables:
 - `education` - degrees and schools
 - `project` - side projects with descriptions
 - `profile` - resume profiles (summaries + keywords)
-- `job_application` - applications with overrides
+- `job_application` - job tracking (status, dates, company, URL) + `resume_doc`
 - `resume_template` - PDF styling settings
 
 ---
@@ -304,6 +351,9 @@ Optional, off by default, never required for local use. See `sync/` and
   one follow-up render runs with the newest state. Saves are deferred
   (`SAVE_IDLE_MS`) and flushed on Download/Back/hide. Don't move DB commits back
   onto every keystroke: a commit on a real disk can spike past 40 ms.
+- The UI thread serializes `main` once per render (`get_state` span); the
+  worker (`resume/render.py:render_main`) builds the view model and compiles. It
+  opens no DB connection.
 - Typst compile releases the GIL; keep heavy pure-Python work out of the render
   worker, it stalls the UI thread.
 - Bench: `tools/bench_preview.py`; correctness: `tests/test_pdf_correctness.py`.
@@ -318,3 +368,6 @@ Optional, off by default, never required for local use. See `sync/` and
 - Boolean columns use INTEGER (0/1) for SQLite compatibility
 - The DB schema/app version lives in `version.py` (`APP_VERSION`) and is stamped
   into each DB file's `PRAGMA user_version`; sync relies on it
+- 1.0 replaced the per-application override columns with `resume_doc`. A pre-1.0
+  file is converted on `connect()` (`db/migrations/m1_resume_doc.py`), after a
+  backup to `<db>.pre-1.0-<timestamp>` (never pruned by sync)
