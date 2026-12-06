@@ -9,19 +9,51 @@ All three entry points end in the same StepPreview(db, db_path, job_data, id):
   open   straight to step 2; the editor loads the saved document
   clone  step 1 (prefilled) -> Next -> clone_application copies the document
 The back button on step 2 closes the wizard entirely (goes to Applications view).
+
+Opening an application whose saved document is damaged shows the error and
+offers "Rebuild from library" (the damaged text is kept in a file next to the
+database). If the user cancels, ``cancelled`` is True and nothing is shown.
 """
 
 from __future__ import annotations
 
+from datetime import datetime
 from pathlib import Path
 
 from PySide6.QtCore import Signal
-from PySide6.QtWidgets import QStackedWidget, QVBoxLayout, QWidget
+from PySide6.QtWidgets import QMessageBox, QStackedWidget, QVBoxLayout, QWidget
 
 from db.database import Database
 from resume import doc as resume_doc
 from ui.wizard.step_details import StepDetails
 from ui.wizard.step_preview import StepPreview
+
+
+def damaged_copy_path(db_path: Path, application_id: int) -> Path:
+    stamp = datetime.now().strftime("%Y%m%d-%H%M%S")
+    return db_path.with_name(f"{db_path.name}.damaged-app{application_id}-{stamp}.json")
+
+
+def ask_rebuild(parent: QWidget, app: dict, error: ValueError, copy_path: Path) -> bool:
+    """Tell the user the saved resume can't be opened; True to rebuild it."""
+    box = QMessageBox(parent)
+    box.setIcon(QMessageBox.Icon.Critical)
+    box.setWindowTitle("Resume can't be opened")
+    box.setText(
+        f"The saved resume for {app.get('company_name') or '?'} — "
+        f"{app.get('position_name') or '?'} is damaged and can't be opened."
+    )
+    box.setInformativeText(
+        "Rebuild from library creates a new resume for this application from "
+        "your current library, like a new application. Edits made in this "
+        "resume are lost. The damaged copy is kept in:\n"
+        f"{copy_path}"
+    )
+    box.setDetailedText(str(error))
+    rebuild = box.addButton("Rebuild from library", QMessageBox.ButtonRole.AcceptRole)
+    box.addButton(QMessageBox.StandardButton.Cancel)
+    box.exec()
+    return box.clickedButton() is rebuild
 
 
 class WizardWidget(QWidget):
@@ -41,6 +73,7 @@ class WizardWidget(QWidget):
         self.db_path = db_path
         self.application_id = application_id
         self._clone_from = clone_from
+        self.cancelled = False  # the user declined to rebuild a damaged resume
 
         self._stack = QStackedWidget()
         QVBoxLayout(self).addWidget(self._stack)
@@ -52,7 +85,11 @@ class WizardWidget(QWidget):
             # document: no step-1 form (it would load profiles and keywords).
             self._step1 = None
             self._stack.addWidget(QWidget())
-            self._build_step2(self._job_data(existing))
+            opened, doc = self._open_doc(existing)
+            if not opened:
+                self.cancelled = True
+                return
+            self._build_step2(self._job_data(existing), doc)
             self._stack.setCurrentIndex(1)
             return
 
@@ -72,6 +109,24 @@ class WizardWidget(QWidget):
             "job_posting_url": app.get("job_posting_url", ""),
         }
 
+    def _open_doc(self, app: dict) -> tuple[bool, dict | None]:
+        """(True, document) to open; (True, None) when there is no document yet
+        (the editor builds one); (False, None) when the user cancelled."""
+        raw = app.get("resume_doc")
+        if not raw:
+            return True, None
+        try:
+            return True, resume_doc.load(raw)
+        except ValueError as e:
+            copy_path = damaged_copy_path(Path(self.db_path), app["id"])
+            if not ask_rebuild(self, app, e, copy_path):
+                return False, None
+            copy_path.write_text(raw, encoding="utf-8")
+            doc = resume_doc.build(self.db, app.get("profile_id"))
+            self.db.save_resume_doc(app["id"], resume_doc.dumps(doc))
+            print(f"[DOC] rebuilt application {app['id']}; damaged copy: {copy_path}")
+            return True, doc
+
     # ------------------------------------------------------------------
 
     def _on_next(self, job_data: dict):
@@ -82,7 +137,15 @@ class WizardWidget(QWidget):
         job_data["status_id"] = status_id
 
         if self._clone_from:
-            self.application_id = self._clone(job_data, referrals)
+            try:
+                self.application_id = self._clone(job_data, referrals)
+            except ValueError as e:
+                QMessageBox.critical(
+                    self, "Can't clone",
+                    "The resume of the application being cloned is damaged. Open "
+                    f"that application to rebuild it, then clone it.\n\n{e}",
+                )
+                return
         else:
             doc = resume_doc.build(
                 self.db, job_data["profile_id"], job_data.get("extra_kw_ids", [])
@@ -122,7 +185,7 @@ class WizardWidget(QWidget):
             referrals=referrals,
         )
 
-    def _build_step2(self, job_data: dict):
+    def _build_step2(self, job_data: dict, doc: dict | None = None):
         if self._stack.count() > 1:
             old = self._stack.widget(1)
             self._stack.removeWidget(old)
@@ -133,6 +196,7 @@ class WizardWidget(QWidget):
             db_path=self.db_path,
             job_data=job_data,
             application_id=self.application_id,
+            doc=doc,
         )
         step2.back_requested.connect(self.closed)
         step2.saved.connect(self._on_saved)

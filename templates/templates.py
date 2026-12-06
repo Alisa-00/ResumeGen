@@ -13,8 +13,13 @@ from datetime import datetime
 
 def format_date(value: str | None, fmt: str = "YYYY") -> str:
     """Format an ISO-ish date ('YYYY-MM-DD', 'YYYY-MM' or 'YYYY') with a
-    YYYY / MMM / MM pattern from app_settings.date_format."""
-    if not value or not value.strip("_- "):
+    YYYY / MMM / MM pattern from app_settings.date_format. A non-text value
+    (from a damaged document) is formatted as its text."""
+    if value is None:
+        return ""
+    if not isinstance(value, str):
+        value = str(value)
+    if not value.strip("_- "):
         return ""
     value = value.strip("_").rstrip("-")
     strftime_fmt = fmt.replace("YYYY", "%Y").replace("MMM", "%b").replace("MM", "%m")

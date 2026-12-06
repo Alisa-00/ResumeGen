@@ -12,6 +12,7 @@ read only by "Refresh from library" and "Save to library".
 from __future__ import annotations
 
 import json
+import re
 import sqlite3
 from datetime import date
 from pathlib import Path
@@ -51,6 +52,45 @@ COALESCE_MS = 0
 # real disk is ~2 ms with spikes past 40 ms (fsync), too slow for every keypress
 # on the UI thread. Pending saves are flushed on download, back, hide and close.
 SAVE_IDLE_MS = 1000
+
+DEFAULT_PDF_NAME = "{company}_{position}_{date}"
+MAX_PDF_NAME_BYTES = 150
+# Path separators and characters Windows forbids in file names, plus controls.
+_UNSAFE_NAME_CHARS = re.compile(r'[<>:"/\\|?*\x00-\x1f\x7f]')
+_WINDOWS_RESERVED = {"CON", "PRN", "AUX", "NUL",
+                     *(f"COM{i}" for i in range(1, 10)), *(f"LPT{i}" for i in range(1, 10))}
+
+
+def pdf_file_name(template: str | None, company: str, position: str, day: str) -> str:
+    """The download's file name (without .pdf): the settings template with its
+    placeholders filled in, made safe as a single file name on every OS.
+
+    User text can't create folders or leave the output folder ("/", "..");
+    the name is capped at MAX_PDF_NAME_BYTES (UTF-8) and never empty.
+    """
+    for candidate in (template, DEFAULT_PDF_NAME):
+        name = ((candidate or "").replace("{company}", company or "")
+                .replace("{position}", position or "").replace("{date}", day))
+        name = _UNSAFE_NAME_CHARS.sub("_", name.replace(" ", "_"))
+        name = name.encode("utf-8")[:MAX_PDF_NAME_BYTES].decode("utf-8", errors="ignore")
+        name = name.strip(". ")
+        if name.strip("_"):
+            break
+    else:
+        name = "resume"
+    if name.split(".")[0].upper() in _WINDOWS_RESERVED:
+        name = f"_{name}"
+    return name
+
+
+def _free_path(path: Path) -> Path:
+    """``path`` or the first free ``<stem>-N<suffix>`` next to it."""
+    n = 2
+    candidate = path
+    while candidate.exists():
+        candidate = path.with_name(f"{path.stem}-{n}{path.suffix}")
+        n += 1
+    return candidate
 
 
 # ── worker ────────────────────────────────────────────────────────────
@@ -93,6 +133,7 @@ class StepPreview(QWidget):
         db_path: Path,
         job_data: dict,
         application_id: int | None = None,
+        doc: dict | None = None,
         parent=None,
     ):
         super().__init__(parent)
@@ -109,7 +150,7 @@ class StepPreview(QWidget):
         self._dirty: bool = False
         self._unsaved_main: str | None = None  # last rendered main, not yet saved
 
-        self._doc: dict = self._load_doc()
+        self._doc: dict = doc if doc is not None else self._load_doc()
         self._ctx = EditorContext(self._doc, self._on_change, self._promote)
 
         self._render_timer = QTimer(self)
@@ -361,25 +402,57 @@ class StepPreview(QWidget):
             return
         self._flush_pending_save()  # the download path is stored on the application
         settings = self.db.get_settings()
-        folder = settings.get("pdf_output_folder") or str(Path.home())
-        tmpl = settings.get("pdf_filename_template") or "{company}_{position}_{date}"
-        auto_name = (
-            tmpl.replace("{company}", self.job_data["company_name"])
-            .replace("{position}", self.job_data["position_name"])
-            .replace("{date}", date.today().strftime("%Y-%m-%d"))
-            .replace(" ", "_")
+        folder = Path(settings.get("pdf_output_folder") or str(Path.home()))
+        name = pdf_file_name(
+            settings.get("pdf_filename_template"),
+            self.job_data["company_name"],
+            self.job_data["position_name"],
+            date.today().strftime("%Y-%m-%d"),
         )
-        out_path = Path(folder) / f"{auto_name}.pdf"
+        out_path = folder / f"{name}.pdf"
+        if out_path.resolve().parent != folder.resolve():  # pdf_file_name prevents this
+            QMessageBox.critical(self, "Download failed", f"Unsafe file name: {name}")
+            return
+        out_path = self._confirm_replace(out_path)
+        if out_path is None:
+            return
         try:
-            out_path.parent.mkdir(parents=True, exist_ok=True)
+            folder.mkdir(parents=True, exist_ok=True)
             out_path.write_bytes(self._pdf_bytes)
         except Exception as e:
             QMessageBox.critical(self, "Download failed", str(e))
             return
         if self.application_id:
-            self.db.set_resume_pdf_path(self.application_id, str(out_path))
+            try:
+                self.db.set_resume_pdf_path(self.application_id, str(out_path))
+            except LookupError as e:
+                self._status_lbl.setText(f"Downloaded; path not stored: {e}")
+                self._status_lbl.setToolTip(str(out_path))
+                return
         self._status_lbl.setText("Downloaded")
         self._status_lbl.setToolTip(str(out_path))
+
+    def _confirm_replace(self, out_path: Path) -> Path | None:
+        """Re-downloading this application's own file replaces it; any other
+        existing file is replaced only if the user agrees, else kept beside the
+        new one. None: cancelled."""
+        if not out_path.exists():
+            return out_path
+        app = self.db.get_application(self.application_id) if self.application_id else None
+        if app and app.get("resume_pdf_path") == str(out_path):
+            return out_path
+        buttons = QMessageBox.StandardButton
+        answer = QMessageBox.question(
+            self, "File already exists",
+            f"{out_path.name} already exists in {out_path.parent}.\n\n"
+            "Replace it? Choose No to keep both files.",
+            buttons.Yes | buttons.No | buttons.Cancel,
+        )
+        if answer == buttons.Yes:
+            return out_path
+        if answer == buttons.No:
+            return _free_path(out_path)
+        return None
 
     # ── library: save to / refresh from ───────────────────────────────
 
@@ -419,7 +492,7 @@ class StepPreview(QWidget):
                 self._do_save(resume_doc.dumps(self._doc))
             resume_doc.promote_item(self.db, self.application_id, self._doc,
                                     item_type, node, parent, recreate=recreate)
-        except (ValueError, sqlite3.Error) as e:
+        except (ValueError, LookupError, sqlite3.Error) as e:
             QMessageBox.critical(self, "Save to library failed", str(e))
             return False
         self._status_lbl.setText("Saved to library")

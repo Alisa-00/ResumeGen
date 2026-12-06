@@ -305,6 +305,11 @@ class AppWindow(QMainWindow):
             application_id=application_id,
             clone_from=clone_from,
         )
+        if wizard.cancelled:  # a damaged resume the user chose not to rebuild
+            wizard.deleteLater()
+            self._wizard_widget = None
+            self._main_stack.setCurrentIndex(0)
+            return
         wizard.closed.connect(self._close_wizard)
         wizard.library_changed.connect(self.reload_views)
         self._wizard_widget = wizard

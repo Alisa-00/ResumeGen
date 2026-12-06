@@ -368,4 +368,13 @@ class SettingsView(QWidget):
             or "{company}_{position}_{date}",
             date_format=self._date_fmt_combo.currentData() or "YYYY",
         )
+        name = self._pdf_filename.text().strip()
+        if name and "{company}" not in name and "{position}" not in name:
+            QMessageBox.warning(
+                self, "Saved",
+                "Settings saved.\n\nThe PDF file name has no {company} or {position}, "
+                "so downloads for different applications get the same name. "
+                "You'll be asked before an existing file is replaced.",
+            )
+            return
         QMessageBox.information(self, "Saved", "Settings saved.")

@@ -20,6 +20,7 @@ from ui.widgets import (
     scrollable,
     check_box,
     Card,
+    save_atomically,
 )
 
 
@@ -126,6 +127,11 @@ class EducationView(QWidget):
         card.deleteLater()
 
     def _save_all(self):
+        tracked = [(card, "_data") for card, _ in self._cards]
+        if save_atomically(self, self.db, self._write_all, "Education", tracked):
+            QMessageBox.information(self, "Saved", "Education saved.")
+
+    def _write_all(self) -> None:
         for card, _ in self._cards:
             f = card._fields
             new_id = self.db.upsert_education(
@@ -143,4 +149,3 @@ class EducationView(QWidget):
                 id=(card._data or {}).get("id"),
             )
             card._data = {**(card._data or {}), "id": new_id}
-        QMessageBox.information(self, "Saved", "Education saved.")

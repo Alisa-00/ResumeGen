@@ -16,24 +16,36 @@ APP_VERSION: tuple[int, int] = (1, 0)
 # user_version is a single signed 32-bit int in SQLite. We pack major/minor as
 # major * 1000 + minor, which leaves plenty of headroom for both fields.
 _MINOR_BASE = 1000
+_MAX_PACKED = 2**31 - 1
+
+
+def _check(version: tuple[int, int]) -> tuple[int, int]:
+    major, minor = version
+    if major < 0 or not 0 <= minor < _MINOR_BASE:
+        raise ValueError(f"invalid version {version!r}: need major >= 0, 0 <= minor < {_MINOR_BASE}")
+    return major, minor
 
 
 def encode_version(version: tuple[int, int]) -> int:
     """Pack a (major, minor) tuple into a single int for PRAGMA user_version."""
-    major, minor = version
-    if minor >= _MINOR_BASE:
-        raise ValueError(f"minor version {minor} exceeds {_MINOR_BASE - 1}")
-    return major * _MINOR_BASE + minor
+    major, minor = _check(version)
+    packed = major * _MINOR_BASE + minor
+    if packed > _MAX_PACKED:
+        raise ValueError(f"version {version!r} does not fit in PRAGMA user_version (32-bit)")
+    return packed
 
 
 def decode_version(packed: int) -> tuple[int, int]:
     """Unpack an int produced by encode_version back into (major, minor)."""
+    if not 0 <= packed <= _MAX_PACKED:
+        raise ValueError(f"invalid packed version {packed!r}")
     return divmod(packed, _MINOR_BASE)
 
 
 def version_str(version: tuple[int, int]) -> str:
     """Human-readable 'major.minor' form, e.g. (0, 1) -> '0.1'."""
-    return f"{version[0]}.{version[1]}"
+    major, minor = _check(version)
+    return f"{major}.{minor}"
 
 
 def is_compatible(local: tuple[int, int], remote: tuple[int, int]) -> bool:

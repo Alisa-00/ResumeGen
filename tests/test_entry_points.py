@@ -32,6 +32,7 @@ from PySide6.QtWidgets import QApplication  # noqa: E402
 
 from db.database import Database  # noqa: E402
 from resume import doc as resume_doc  # noqa: E402
+from resume.render import view_model  # noqa: E402
 from tests.legacy_fixture import insert_legacy_apps, make_legacy_db  # noqa: E402
 from tools.perf_fixtures import build_fixture  # noqa: E402
 from ui.wizard import step_preview as step_preview_mod  # noqa: E402
@@ -323,6 +324,67 @@ def test_sections_enable_and_reorder() -> None:
     step.close()
 
 
+def _language_names(nodes: list[dict]) -> list[str]:
+    return [n["name"] for n in nodes]
+
+
+def test_language_order_per_resume() -> None:
+    """▲▼ in a resume's Languages section reorders that resume only: the PDF
+    follows, the order survives reopening, the library default is untouched."""
+    db, profile_id = _fixture()
+    library = _language_names(db.get_languages())
+    step = _new_step(db, profile_id)
+    rows = step._section_list.get_content("languages")._list.item_widgets()
+    assert _language_names([r.node for r in rows]) == library, "starts in library order"
+    rows[0].moved_down.emit(rows[0])
+    _settle_and_save(step)
+
+    expected = [library[1], library[0], *library[2:]]
+    main = _stored(db, step.application_id)["main"]
+    section = next(s for s in main["sections"] if s["kind"] == "languages")
+    assert _language_names(section["items"]) == expected, section["items"]
+    assert _language_names(view_model(main)["languages"]) == expected
+    assert _language_names(db.get_languages()) == library, "library default untouched"
+    app_id = step.application_id
+    step.close()
+
+    wizard = WizardWidget(db, db.db_path, application_id=app_id)
+    rows = _step2(wizard)._section_list.get_content("languages")._list.item_widgets()
+    assert _language_names([r.node for r in rows]) == expected
+    wizard.close()
+
+
+def test_library_language_order_is_the_default() -> None:
+    """▲▼ in the Languages view saves the default order right away (no Save
+    All), and new resumes start with it. A row added with Save All can be
+    moved and saved again without creating a duplicate."""
+    from ui.views import languages as languages_view
+
+    db, profile_id = _fixture()
+    before = _language_names(db.get_languages())
+    view = languages_view.LanguagesView(db)
+    view._rows[-1].moved_up.emit(view._rows[-1])
+    moved = [*before[:-2], before[-1], before[-2]]
+    assert _language_names(db.get_languages()) == moved
+    doc = resume_doc.build(db, profile_id, [])
+    section = next(s for s in doc["main"]["sections"] if s["kind"] == "languages")
+    assert _language_names(section["items"]) == moved
+
+    real_info = languages_view.QMessageBox.information
+    languages_view.QMessageBox.information = lambda *a, **k: None
+    try:
+        view._add_row()
+        view._rows[-1].f_name.setText("Italian")
+        view._save_all()
+        view._rows[-1].moved_up.emit(view._rows[-1])
+        view._save_all()
+    finally:
+        languages_view.QMessageBox.information = real_info
+    names = _language_names(db.get_languages())
+    assert names == [*moved[:-1], "Italian", moved[-1]], names
+    view.close()
+
+
 # ── applications view ─────────────────────────────────────────────────
 
 
@@ -334,7 +396,8 @@ def test_details_panel_switching_with_referrals() -> None:
 
     db, profile_id = _fixture()
     ids = [db.create_application(profile_id=profile_id, status_id=1, position_name="P",
-                                 company_name=name, resume_doc="{}") for name in "AB"]
+                                 company_name=name, resume_doc='{"doc_version": 1}')
+           for name in "AB"]
     for n in range(3):
         db.add_application_referral(application_id=ids[0], name=f"R{n}", email="r@x.y")
     apps = [db.get_application(i) for i in ids]

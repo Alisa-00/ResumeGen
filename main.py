@@ -14,9 +14,11 @@ from pathlib import Path
 # push still in flight past this bound cannot hold the process open).
 _SHUTDOWN_PUSH_TIMEOUT = 10.0
 
+from PySide6.QtCore import Qt
 from PySide6.QtWidgets import QApplication, QFileDialog, QMessageBox, QWidget
 
 from db.database import Database
+from db.migrations.m1_resume_doc import MigrationBlocked
 from perf import trace
 from ui.ui import AppWindow
 from sync.config import SyncConfig
@@ -239,7 +241,17 @@ def main():
 
     db_path.parent.mkdir(parents=True, exist_ok=True)
     db = Database(db_path)
-    db.connect()
+    try:
+        db.connect()
+    except MigrationBlocked as e:
+        # The 1.0 upgrade found data it can't convert and changed nothing.
+        print(e, file=sys.stderr)
+        box = QMessageBox(QMessageBox.Icon.Critical, "ResumeGen can't upgrade your database",
+                          str(e).removeprefix("[MIGRATE] "))
+        box.setTextInteractionFlags(Qt.TextInteractionFlag.TextSelectableByMouse)
+        box.exec()
+        db.close()
+        sys.exit(1)
 
     sync_cfg = SyncConfig.load()
     engine = SyncEngine(db, sync_cfg)

@@ -297,6 +297,7 @@ QT_QPA_PLATFORM=offscreen uv run python tests/test_entry_points.py  # new / open
 | Deferred save of the last rendered state; flush on hide; explicit Save | `test_preview_scheduling.py` (deferred, hide); manual (Save button, Back, Download) |
 | Download PDF (refused while rendering, folder/filename settings, `resume_pdf_path`) | manual |
 | Section reorder / enable; disabled sections keep content | `test_entry_points.py::test_sections_enable_and_reorder` |
+| Language order: library default (▲▼ saves at once, new resumes start with it) and per resume (▲▼ in the editor, kept on reopen, library untouched) | `test_resume_doc.py::test_language_schema_and_default_order`, `test_entry_points.py::test_library_language_order_is_the_default`, `::test_language_order_per_resume` |
 | Per-section editing parity (contact, summary, experience, education, projects, languages, keywords) | manual walk-through below; render parity by `test_resume_doc_parity.py` |
 | ↺ Reset / ⤴ Save to library, per kind | `test_resume_doc.py` (every item type), `test_entry_points.py` (bullet via the widget) |
 | Promote: conflict and deleted-row prompts, all-or-nothing, other apps untouched | `test_resume_doc.py` |
@@ -328,5 +329,5 @@ Setup and isolation (local DB, sync config, server snapshots): see
 8. Settings → Sync shows app version 1.0.
 
 #### Results
-- Tests not yet done
+- Manual pass completed by the user on a copy of real pre-1.0 data, no issues reported (recorded 2026-12-06; per-step notes were not kept).
 

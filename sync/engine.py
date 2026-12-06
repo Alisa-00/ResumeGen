@@ -54,9 +54,18 @@ def _utcnow_iso() -> str:
     return datetime.now(timezone.utc).isoformat(timespec="seconds")
 
 
+def _connect_existing(db_path: Path) -> sqlite3.Connection:
+    """A private connection to an existing database file. sqlite3.connect
+    alone would create an empty database at a missing path (and a push of
+    that would replace the server copy with nothing)."""
+    if not Path(db_path).is_file():
+        raise FileNotFoundError(f"database file not found: {db_path}")
+    return sqlite3.connect(db_path)
+
+
 def read_data_version(db_path: Path) -> tuple[int, int]:
     """Read PRAGMA user_version via a private connection (worker-thread safe)."""
-    conn = sqlite3.connect(db_path)
+    conn = _connect_existing(db_path)
     try:
         packed = conn.execute("PRAGMA user_version").fetchone()[0]
     finally:
@@ -70,10 +79,10 @@ def _consistent_db_bytes(db_path: Path) -> bytes:
     Uses a private connection (not the app's live one), so it is thread-safe and
     correctly captures data still sitting in the WAL.
     """
+    src = _connect_existing(db_path)
     fd, tmp_name = tempfile.mkstemp(suffix=".db")
     os.close(fd)  # we only need the path; sqlite opens its own handle below
     tmp = Path(tmp_name)
-    src = sqlite3.connect(db_path)
     try:
         dst = sqlite3.connect(tmp)
         try:

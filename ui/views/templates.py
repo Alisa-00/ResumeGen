@@ -22,6 +22,7 @@ from ui.widgets import (
     field,
     scrollable,
     Card,
+    save_atomically,
 )
 
 FONT_OPTIONS = [
@@ -178,16 +179,24 @@ class TemplatesView(QWidget):
 
     def _save_all(self):
         for card, _ in self._cards:
-            f = card._fields
-            min_bp = f["min_bp"].value()
-            max_bp = f["max_bp"].value()
+            min_bp = card._fields["min_bp"].value()
+            max_bp = card._fields["max_bp"].value()
             if min_bp > max_bp:
                 QMessageBox.warning(
                     self,
                     "Invalid",
-                    f"Min bullets ({min_bp}) cannot exceed max ({max_bp}).",
+                    f"Min bullets ({min_bp}) cannot exceed max ({max_bp}). Nothing was saved.",
                 )
                 return
+        tracked = [(card, "_data") for card, _ in self._cards]
+        if save_atomically(self, self.db, self._write_all, "Templates", tracked):
+            QMessageBox.information(self, "Saved", "Templates saved.")
+
+    def _write_all(self) -> None:
+        for card, _ in self._cards:
+            f = card._fields
+            min_bp = f["min_bp"].value()
+            max_bp = f["max_bp"].value()
             new_id = self.db.upsert_template(
                 name=f["name"].text().strip() or "Untitled",
                 font_family=f["font"].currentText(),
@@ -201,7 +210,6 @@ class TemplatesView(QWidget):
                 id=(card._data or {}).get("id"),
             )
             card._data = {**(card._data or {}), "id": new_id}
-        QMessageBox.information(self, "Saved", "Templates saved.")
 
 
 def _default_template_data() -> dict:

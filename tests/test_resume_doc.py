@@ -230,6 +230,51 @@ def test_promote_keeps_sort_order_and_keywords() -> None:
                         (lang["origin_id"],))["sort_order"] == sort_before
 
 
+def test_language_schema_and_default_order() -> None:
+    """The language table has sort_order from the start (no migration line on
+    a new database). New languages go to the end of the default order, updates
+    keep their place, and a new resume starts in the library order."""
+    import contextlib
+    import io
+
+    out = io.StringIO()
+    db = Database(_tmp / "language-order.db")
+    with contextlib.redirect_stdout(out):
+        db.connect()
+    assert "language.sort_order" not in out.getvalue(), out.getvalue()
+    assert "sort_order" in {c["name"] for c in db.fetch_all("PRAGMA table_info(language)")}
+
+    def names() -> list[str]:
+        return [l["name"] for l in db.get_languages()]
+
+    english = db.upsert_language("English", "Native")
+    german = db.upsert_language("German", "B2")
+    french = db.upsert_language("French", "A2")
+    assert names() == ["English", "German", "French"], names()
+    assert db.upsert_language("German", "C1") == german, "same name updates in place"
+    db.upsert_language("English", "Fluent", id=english)
+    assert names() == ["English", "German", "French"], "updates keep their position"
+
+    db.set_language_order([french, english, german])
+    assert names() == ["French", "English", "German"]
+    doc = resume_doc.build(db, db.upsert_profile("P"), [])
+    in_resume = [l["name"] for l in _section(doc, "languages")["items"]]
+    assert in_resume == ["French", "English", "German"], in_resume
+    rendered = [l["name"] for l in view_model(doc["main"])["languages"]]
+    assert rendered == ["French", "English", "German"], rendered
+    db.close()
+
+
+def test_promote_recreated_language_goes_last() -> None:
+    db, profile_id = _fixture_db()
+    app_id, doc = _new_app(db, profile_id)
+    node = _section(doc, "languages")["items"][0]
+    db.delete_language(node["origin_id"])
+    resume_doc.promote_item(db, app_id, doc, languages.LANGUAGE, node, None, recreate=True)
+    assert db.get_languages()[-1]["name"] == node["name"], db.get_languages()
+    db.close()
+
+
 def test_promote_is_all_or_nothing() -> None:
     db, profile_id = _fixture_db()
     app_id, doc = _new_app(db, profile_id)
@@ -422,6 +467,62 @@ def test_migration_rolls_back_on_failure() -> None:
     conn.close()
     assert "included_bullets" in cols and "resume_doc" not in cols, "must roll back"
     assert version == 1, "still 0.1"
+
+
+def _assert_still_pre_1_0(path: Path) -> None:
+    conn = sqlite3.connect(path)
+    cols = {r[1] for r in conn.execute("PRAGMA table_info(job_application)")}
+    version = conn.execute("PRAGMA user_version").fetchone()[0]
+    conn.close()
+    assert "included_bullets" in cols and "resume_doc" not in cols, "must roll back"
+    assert version == 1, "still 0.1"
+
+
+def test_migration_blocked_message_names_the_problem() -> None:
+    """A value the conversion can't read stops the upgrade before anything is
+    changed (no backup either), naming the application, column and fix."""
+    from db.migrations.m1_resume_doc import MigrationBlocked
+
+    path, ids = _legacy_db()
+    conn = sqlite3.connect(path)
+    conn.execute("UPDATE job_application SET sections_enabled='null' WHERE id=?", (ids["full"],))
+    conn.commit()
+    conn.close()
+    db = Database(path)
+    try:
+        db.connect()
+        raise AssertionError("expected the upgrade to be blocked")
+    except MigrationBlocked as e:
+        message = str(e)
+    finally:
+        db.close()
+    assert f"job application {ids['full']} " in message
+    assert "column sections_enabled holds null" in message
+    assert f"UPDATE job_application SET sections_enabled=NULL WHERE id={ids['full']};" in message
+    assert "your data is unchanged" in message
+    _assert_still_pre_1_0(path)
+    assert not list(path.parent.glob(f"{path.name}.pre-1.0-*")), "no backup when blocked early"
+
+
+def test_migration_rolls_back_when_conversion_fails() -> None:
+    """A failure past the pre-flight check rolls the whole conversion back."""
+    from db.migrations.m1_resume_doc import MigrationBlocked
+
+    path, ids = _legacy_db()
+    conn = sqlite3.connect(path)
+    conn.execute("UPDATE job_application SET included_languages=? WHERE id=?",
+                 ('[{"id": [1]}]', ids["full"]))  # passes the shape check, fails converting
+    conn.commit()
+    conn.close()
+    db = Database(path)
+    try:
+        db.connect()
+        raise AssertionError("expected the migration to fail")
+    except MigrationBlocked as e:
+        assert f"job application {ids['full']} " in str(e) and "backup" in str(e)
+    finally:
+        db.close()
+    _assert_still_pre_1_0(path)
 
 
 def test_new_database_is_1_0_without_backup() -> None:

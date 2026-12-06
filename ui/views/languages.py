@@ -20,6 +20,8 @@ from ui.widgets import (
     flat_link_btn,
     small_danger_btn,
     scrollable,
+    duplicate_names,
+    save_atomically,
 )
 
 
@@ -119,8 +121,9 @@ class LanguagesView(QWidget):
         layout.addWidget(hline())
 
         help_lbl = QLabel(
-            "Add languages with proficiency levels. Use ▲/▼ to set the default order. "
-            "This order is used when creating new applications."
+            "Add languages with proficiency levels. ▲/▼ sets the default order (saved "
+            "right away), which new resumes start with. Each resume can reorder its "
+            "own languages in the resume editor."
         )
         help_lbl.setStyleSheet("color: #a6adc8; font-size: 14px;")
         help_lbl.setWordWrap(True)
@@ -178,25 +181,47 @@ class LanguagesView(QWidget):
         row.deleteLater()
 
     def _move_up(self, row: _LanguageRow):
-        idx = self._rows.index(row)
-        if idx > 0:
-            self._rows[idx], self._rows[idx - 1] = self._rows[idx - 1], self._rows[idx]
-            _reorder_layout(self._rows_layout, self._rows)
+        self._move(row, -1)
 
     def _move_down(self, row: _LanguageRow):
+        self._move(row, +1)
+
+    def _move(self, row: _LanguageRow, delta: int) -> None:
         idx = self._rows.index(row)
-        if idx < len(self._rows) - 1:
-            self._rows[idx], self._rows[idx + 1] = self._rows[idx + 1], self._rows[idx]
-            _reorder_layout(self._rows_layout, self._rows)
+        new = idx + delta
+        if new < 0 or new >= len(self._rows):
+            return
+        self._rows[idx], self._rows[new] = self._rows[new], self._rows[idx]
+        _reorder_layout(self._rows_layout, self._rows)
+        self._save_order()
+
+    def _save_order(self) -> None:
+        """Store the default order of the saved languages now. Rows not saved
+        yet get their position on Save All."""
+        ids = [r._data["id"] for r in self._rows if r._data and r._data.get("id")]
+        self.db.set_language_order(ids)
 
     def _save_all(self):
+        dupes = duplicate_names(row.get_data()["name"] for row in self._rows)
+        if dupes:
+            QMessageBox.warning(
+                self, "Duplicate languages",
+                "Each language can be listed once. Listed more than once: "
+                + ", ".join(f'"{n}"' for n in dupes) + ". Nothing was saved.",
+            )
+            return
+        tracked = [(row, "_data") for row in self._rows]
+        if save_atomically(self, self.db, self._write_all, "Languages", tracked):
+            QMessageBox.information(self, "Saved", "Languages saved.")
+
+    def _write_all(self) -> None:
         for i, row in enumerate(self._rows):
             data = row.get_data()
             if data["name"]:
-                self.db.upsert_language(
+                data["id"] = self.db.upsert_language(
                     name=data["name"],
                     proficiency_level=data["proficiency_level"],
                     id=data["id"],
                     sort_order=i,
                 )
-        QMessageBox.information(self, "Saved", "Languages saved.")
+                row._data = data  # later moves and saves update this row

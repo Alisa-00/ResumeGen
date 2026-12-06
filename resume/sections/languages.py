@@ -64,11 +64,10 @@ def items(section: dict) -> Iterator[ItemRef]:
 
 
 def _write(db: Database, node: dict, parent: dict | None, exists: bool) -> int:
+    # The library's default order is untouched: an existing language keeps its
+    # position, a re-created one goes to the end.
     name, level = node.get("name") or "", node.get("proficiency_level") or ""
-    if not exists:
-        return db.upsert_language(name, level)
-    row = db.fetch_one("SELECT sort_order FROM language WHERE id=?", (node["origin_id"],))
-    return db.upsert_language(name, level, id=node["origin_id"], sort_order=row["sort_order"])
+    return db.upsert_language(name, level, id=node["origin_id"] if exists else None)
 
 
 LANGUAGE = list_item_type(

@@ -5,9 +5,12 @@ resume document (job_application.resume_doc).
 
 Called from Database.connect() while the stamped user_version is below 1.0,
 before the version is stamped. Steps:
+  0. check every application's legacy values; if any can't be converted, stop
+     with MigrationBlocked listing them (no data is changed, no backup taken);
   1. back up the DB file to <db>.pre-1.0-<timestamp> (never pruned);
   2. in one transaction: add resume_doc, convert every application, drop the
-     override columns and the application_bullet_override table.
+     override columns and the application_bullet_override table. Any failure
+     rolls the whole conversion back (MigrationBlocked again).
 
 Each application's origin is snapshotted from the CURRENT library (the
 creation-time data was never stored). Its main applies the legacy overrides
@@ -53,6 +56,29 @@ LEGACY_COLUMNS = (
 EDUCATION_EDITABLE = ("degree", "school", "school_url", "location", "field",
                       "start_date", "end_date")
 
+# What each legacy JSON column held when the pre-1.0 editor wrote it.
+_INT_LIST = "a JSON list of ids"
+_LEGACY_SHAPES: dict[str, str] = {
+    "extra_keywords": _INT_LIST,
+    "keyword_list": _INT_LIST,
+    "included_experiences": _INT_LIST,
+    "included_education": _INT_LIST,
+    "included_projects": _INT_LIST,
+    "section_order": "a JSON list of section names",
+    "sections_enabled": "a JSON object of section flags",
+    "contact_override": "a JSON object of contact fields",
+    "websites_override": "a JSON list of website objects",
+    "included_languages": "a JSON list of language objects",
+    "included_bullets": "a JSON object mapping job ids to lists of bullet ids",
+    "experience_overrides": "a JSON object mapping job ids to field objects",
+    "education_overrides": "a JSON object mapping education ids to field objects",
+}
+
+
+class MigrationBlocked(RuntimeError):
+    """The 1.0 upgrade can't convert this database. The message is meant for
+    the user: what is wrong, that nothing was changed, and how to continue."""
+
 
 # ── entry point ──────────────────────────────────────────────────────────
 
@@ -70,6 +96,9 @@ def migrate(db: Database) -> Path | None:
         raise RuntimeError(
             f"[MIGRATE] SQLite {sqlite3.sqlite_version} cannot drop columns; 3.35+ is required"
         )
+    problems = legacy_problems(db, legacy)
+    if problems:
+        raise MigrationBlocked(blocked_message(db.db_path, problems))
     backup = backup_db(db.db_path)
     conn.execute("BEGIN")
     try:
@@ -80,6 +109,8 @@ def migrate(db: Database) -> Path | None:
             for column in legacy:
                 conn.execute(f"ALTER TABLE job_application DROP COLUMN {column}")
             conn.execute("DROP TABLE IF EXISTS application_bullet_override")
+    except _ConversionFailed as e:
+        raise MigrationBlocked(blocked_message(db.db_path, [e.problem], backup)) from e.__cause__
     except sqlite3.DatabaseError as e:
         raise RuntimeError(f"[MIGRATE] resume_doc migration failed (backup: {backup}): {e}") from e
     print(f"[MIGRATE] converted applications to resume documents (backup: {backup.name})")
@@ -106,6 +137,101 @@ def backup_db(db_path: Path) -> Path:
     return target
 
 
+# ── pre-flight check ─────────────────────────────────────────────────────
+
+
+class _ConversionFailed(Exception):
+    def __init__(self, problem: str):
+        super().__init__(problem)
+        self.problem = problem
+
+
+def _app_label(app: dict) -> str:
+    return (f"job application {app['id']} "
+            f"({app.get('company_name') or '?'} \u2014 {app.get('position_name') or '?'})")
+
+
+def _shape_ok(column: str, value: object) -> bool:
+    def ids(v: object) -> bool:
+        return isinstance(v, list) and all(isinstance(i, int) and not isinstance(i, bool)
+                                           for i in v)
+
+    def id_keys(v: object) -> bool:
+        return isinstance(v, dict) and all(str(k).lstrip("-").isdigit() for k in v)
+
+    def objects(v: object) -> bool:
+        return isinstance(v, list) and all(isinstance(i, dict) for i in v)
+
+    if _LEGACY_SHAPES[column] == _INT_LIST:
+        return ids(value)
+    return {
+        "section_order": lambda v: isinstance(v, list) and all(isinstance(i, str) for i in v),
+        "sections_enabled": lambda v: isinstance(v, dict),
+        "contact_override": lambda v: isinstance(v, dict),
+        "websites_override": objects,
+        "included_languages": objects,
+        "included_bullets": lambda v: id_keys(v) and all(ids(b) for b in v.values()),
+        "experience_overrides": lambda v: id_keys(v) and all(isinstance(m, dict)
+                                                             for m in v.values()),
+        "education_overrides": lambda v: id_keys(v) and all(isinstance(m, dict)
+                                                            for m in v.values()),
+    }[column](value)
+
+
+def _describe(raw: str) -> str:
+    text = raw if len(raw) <= 60 else raw[:57] + "..."
+    return "null" if raw.strip() == "null" else repr(text)
+
+
+def legacy_problems(db: Database, legacy_columns: list[str]) -> list[str]:
+    """Every legacy value the conversion can't read, one line each."""
+    problems = []
+    checked = [c for c in legacy_columns if c in _LEGACY_SHAPES]
+    for app in db.fetch_all("SELECT * FROM job_application"):
+        if app.get("resume_doc"):
+            continue
+        for column in checked:
+            raw = app.get(column)
+            if not raw:
+                continue  # unset: the library default, as before 1.0
+            try:
+                value = json.loads(raw)
+                ok = _shape_ok(column, value)
+            except (TypeError, ValueError):
+                ok = False
+            if not ok:
+                problems.append(
+                    f"{_app_label(app)}: column {column} holds {_describe(str(raw))}; "
+                    f"expected {_LEGACY_SHAPES[column]}.\n"
+                    f"    To clear it: UPDATE job_application SET {column}=NULL "
+                    f"WHERE id={app['id']};"
+                )
+        text = app.get("summary_text_override")
+        if text is not None and not isinstance(text, str):
+            problems.append(f"{_app_label(app)}: column summary_text_override holds "
+                            f"{text!r}; expected text.")
+    return problems
+
+
+def blocked_message(db_path: Path, problems: list[str], backup: Path | None = None) -> str:
+    listed = "\n".join(f"  - {p}" for p in problems)
+    saved = f"\nA backup taken before the attempt: {backup}\n" if backup else ""
+    return (
+        "[MIGRATE] ResumeGen 1.0 can't upgrade this database.\n\n"
+        f"Database: {db_path}\n\n"
+        "Saved resume data in these applications can't be converted:\n"
+        f"{listed}\n\n"
+        "No application was converted: your data is unchanged and the database is "
+        "still in the pre-1.0 format.\n"
+        f"{saved}\n"
+        "To continue, close ResumeGen and clear the listed values with an SQLite tool "
+        "(for example: sqlite3 \"<database>\" \"UPDATE ...\"). Clearing a value makes "
+        "that part of the resume use your library defaults, as for a new resume. "
+        "Or delete those applications with the previous version of ResumeGen. "
+        "Then start ResumeGen again."
+    )
+
+
 def _columns(conn: sqlite3.Connection, table: str) -> set[str]:
     return {row[1] for row in conn.execute(f"PRAGMA table_info({table})")}
 
@@ -130,7 +256,7 @@ def _convert_applications(db: Database, has_override_table: bool) -> None:
         try:
             doc = legacy_doc(db, app, overrides.get(app["id"], {}))
         except (ValueError, TypeError, KeyError, AttributeError) as e:
-            raise RuntimeError(f"[MIGRATE] cannot convert application {app['id']}: {e!r}") from e
+            raise _ConversionFailed(f"{_app_label(app)}: conversion failed: {e!r}") from e
         db.execute(
             "UPDATE job_application SET resume_doc=? WHERE id=?",
             (resume_doc.dumps(doc), app["id"]),

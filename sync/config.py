@@ -54,9 +54,9 @@ class SyncConfig:
             except (json.JSONDecodeError, OSError):
                 data = {}  # corrupt or unreadable — fall back to defaults
 
-        # keep only known fields so an old/new file shape never breaks construction
-        known = {f for f in cls.__dataclass_fields__}
-        cfg = cls(**{k: v for k, v in data.items() if k in known})
+        if not isinstance(data, dict):
+            data = {}  # e.g. "null" or "[]": as corrupt
+        cfg = cls(**_known_fields(cls(), data))
 
         if not cfg.device_id:
             cfg.device_id = uuid.uuid4().hex
@@ -75,3 +75,25 @@ class SyncConfig:
         except OSError:
             pass
         tmp.replace(path)  # atomic on the same filesystem
+
+
+def _known_fields(defaults: SyncConfig, data: dict) -> dict:
+    """The fields of ``data`` this version knows, each of its default's type.
+
+    Unknown keys (an older/newer file shape) are dropped; a value of the wrong
+    type (null, a number for a URL, a negative seq) falls back to the default.
+    """
+    values = {}
+    for name in defaults.__dataclass_fields__:
+        if name not in data:
+            continue
+        value, default = data[name], getattr(defaults, name)
+        if isinstance(default, bool):
+            ok = isinstance(value, bool)
+        elif isinstance(default, int):
+            ok = isinstance(value, int) and not isinstance(value, bool) and value >= 0
+        else:
+            ok = isinstance(value, type(default))
+        if ok:
+            values[name] = value
+    return values

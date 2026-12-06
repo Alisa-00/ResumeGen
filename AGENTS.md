@@ -32,6 +32,8 @@ uv run python tests/test_resume_doc_parity.py # new + migrated docs render the p
 uv run python tests/test_pdf_correctness.py   # PDF output, incl. margins
 uv run python tests/test_preview_scheduling.py  # preview render/save scheduling
 uv run python tests/test_entry_points.py      # wizard: new / open / clone, item controls, refresh
+uv run python tests/test_matrix.py --quiet    # edge-value matrix: every call x happy/zero/null/min/max
+uv run python tests/test_matrix_ui.py --quiet # same for user actions (Qt, offscreen)
 ```
 
 ### Adding Tests (Recommended)

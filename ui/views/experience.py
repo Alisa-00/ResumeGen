@@ -27,6 +27,7 @@ from ui.widgets import (
     KeywordTagger,
     CollapsiblePanel,
     small_danger_btn,
+    save_atomically,
 )
 
 
@@ -277,6 +278,14 @@ class ExperienceView(QWidget):
         card.deleteLater()
 
     def _save_all(self):
+        tracked = []
+        for card, _ in self._cards:
+            tracked.append((card, "_data"))
+            tracked += [(row, "_data") for row in card._bp_panel._rows]
+        if save_atomically(self, self.db, self._write_all, "Work experience", tracked):
+            QMessageBox.information(self, "Saved", "Work experience saved.")
+
+    def _write_all(self) -> None:
         for card, _ in self._cards:
             f = card._fields
             new_id = self.db.upsert_work_experience(
@@ -294,4 +303,3 @@ class ExperienceView(QWidget):
             )
             card._bp_panel.save(new_id)
             card._data = {**(card._data or {}), "id": new_id}
-        QMessageBox.information(self, "Saved", "Work experience saved.")

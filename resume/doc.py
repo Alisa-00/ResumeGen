@@ -83,9 +83,18 @@ def section_layout(db: Database, profile_id: int | None) -> tuple[list[str], dic
     source = db.get_profile_settings(profile_id) if profile_id is not None else None
     if not (source and source.get("section_order")):
         source = db.get_settings()
-    order = json.loads(source.get("section_order") or "[]")
-    enabled = {k: bool(v) for k, v in json.loads(source.get("sections_enabled") or "{}").items()}
-    return order, enabled
+    order = _stored_json(source.get("section_order"), list)
+    enabled = {k: bool(v) for k, v in _stored_json(source.get("sections_enabled"), dict).items()}
+    return [k for k in order if isinstance(k, str)], enabled
+
+
+def _stored_json(text: str | None, expected: type):
+    """A stored layout value, or an empty one when it is unset or unreadable."""
+    try:
+        value = json.loads(text) if text else None
+    except ValueError:
+        value = None
+    return value if isinstance(value, expected) else expected()
 
 
 def initial_main(
@@ -135,9 +144,16 @@ def load(text: str | None) -> dict:
     """
     if not text:
         raise ValueError("[DOC] empty resume document")
-    doc = json.loads(text)
+    try:
+        doc = json.loads(text)
+    except ValueError as e:
+        raise ValueError(f"[DOC] the resume document is not valid JSON: {e}") from None
+    if not isinstance(doc, dict):
+        raise ValueError(f"[DOC] the resume document must be an object, not {_kind(doc)}")
     version = doc.get("doc_version")
-    if not isinstance(version, int) or version > DOC_VERSION:
+    if isinstance(version, bool) or not isinstance(version, int) or version < 0:
+        raise ValueError(f"[DOC] invalid doc_version {version!r}")
+    if version > DOC_VERSION:
         raise ValueError(f"[DOC] unsupported doc_version {version!r} (this app: {DOC_VERSION})")
     while version < DOC_VERSION:
         upgrade = _UPGRADERS.get(version)
@@ -145,8 +161,51 @@ def load(text: str | None) -> dict:
             raise ValueError(f"[DOC] no upgrader from doc_version {version}")
         doc = upgrade(doc)
         version = doc["doc_version"]
+    _check_shape(doc)
     _normalize(doc)
     return doc
+
+
+def _kind(value: object) -> str:
+    return "null" if value is None else type(value).__name__
+
+
+def _expect(value: object, expected: type, where: str) -> None:
+    """Missing parts (None from .get) are filled in by _normalize; present
+    parts must have the right type."""
+    if value is not None and not isinstance(value, expected):
+        name = "a list" if expected is list else "an object"
+        raise ValueError(f"[DOC] {where} must be {name}, not {_kind(value)}")
+
+
+def _check_shape(doc: dict) -> None:
+    """Raise ValueError when the document's structure is damaged."""
+    for part in ("origin", "main"):
+        if part in doc and doc[part] is None:
+            raise ValueError(f"[DOC] {part} must be an object, not null")
+        _expect(doc.get(part), dict, part)
+    origin, main = doc.get("origin") or {}, doc.get("main") or {}
+    _expect(origin.get("style"), dict, "origin.style")
+    _expect(main.get("style"), dict, "main.style")
+    if "sections" in main and main["sections"] is None:
+        raise ValueError("[DOC] main.sections must be a list, not null")
+    _expect(main.get("sections"), list, "main.sections")
+    for i, section in enumerate(main.get("sections") or []):
+        where = f"main.sections[{i}]"
+        if not isinstance(section, dict):
+            raise ValueError(f"[DOC] {where} must be an object, not {_kind(section)}")
+        _expect(section.get("data"), dict, f"{where}.data")
+        _check_nodes((section.get("data") or {}).get("websites"), f"{where}.data.websites")
+        _check_nodes(section.get("items"), f"{where}.items")
+        for j, item in enumerate(section.get("items") or []):
+            _check_nodes(item.get("bullets"), f"{where}.items[{j}].bullets")
+
+
+def _check_nodes(nodes: object, where: str) -> None:
+    _expect(nodes, list, where)
+    for i, node in enumerate(nodes or []):
+        if not isinstance(node, dict):
+            raise ValueError(f"[DOC] {where}[{i}] must be an object, not {_kind(node)}")
 
 
 def _normalize(doc: dict) -> None:

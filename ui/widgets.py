@@ -5,6 +5,9 @@ Shared widget factories and reusable components used across views.
 
 from __future__ import annotations
 
+import sqlite3
+from collections.abc import Callable, Iterable
+
 from PySide6.QtGui import QFont, QPainter, QPen, QColor
 from PySide6.QtCore import Qt, Signal, QSize, QRect, QPointF
 from PySide6.QtWidgets import (
@@ -13,7 +16,53 @@ from PySide6.QtWidgets import (
     QComboBox, QSizePolicy,
     QListWidget, QListWidgetItem,
     QCheckBox, QStyle, QStyleOptionButton,
+    QMessageBox,
 )
+
+
+def duplicate_names(names: Iterable[str]) -> list[str]:
+    """Names that occur more than once, compared case-insensitively (blank
+    names ignored), in first-seen spelling."""
+    seen: dict[str, str] = {}
+    dupes: dict[str, str] = {}
+    for name in names:
+        key = name.strip().casefold()
+        if not key:
+            continue
+        if key in seen:
+            dupes.setdefault(key, seen[key])
+        else:
+            seen[key] = name.strip()
+    return list(dupes.values())
+
+
+def save_atomically(
+    parent: QWidget,
+    db,
+    save: Callable[[], None],
+    what: str,
+    tracked: Iterable[tuple[object, str]] = (),
+) -> bool:
+    """Run a view's "Save" as one transaction.
+
+    On failure the database is rolled back, the ``(object, attribute)`` pairs in
+    ``tracked`` (the row ids the save assigns) get their old values back, so the
+    next save doesn't point at rolled-back rows, and the user is told. Returns
+    True when everything was saved.
+    """
+    before = [(obj, attr, getattr(obj, attr)) for obj, attr in tracked]
+    try:
+        with db.transaction():
+            save()
+    except (sqlite3.Error, ValueError, LookupError) as e:
+        for obj, attr, value in before:
+            setattr(obj, attr, value)
+        QMessageBox.critical(
+            parent, "Not saved",
+            f"{what} could not be saved. Nothing was changed.\n\n{e}",
+        )
+        return False
+    return True
 
 
 # ----------------------------------------------------------------------

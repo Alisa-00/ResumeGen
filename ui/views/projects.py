@@ -9,6 +9,7 @@ from db.database import Database
 from ui.widgets import (
     section_title, hline, primary_btn, flat_link_btn,
     field, date_field, scrollable, check_box, Card, KeywordTagger,
+    save_atomically,
 )
 
 
@@ -107,6 +108,11 @@ class ProjectsView(QWidget):
         card.deleteLater()
 
     def _save_all(self):
+        tracked = [(card, "_data") for card, _ in self._cards]
+        if save_atomically(self, self.db, self._write_all, "Projects", tracked):
+            QMessageBox.information(self, "Saved", "Projects saved.")
+
+    def _write_all(self) -> None:
         for card, _ in self._cards:
             f = card._fields
             new_id = self.db.upsert_project(
@@ -120,4 +126,3 @@ class ProjectsView(QWidget):
             )
             self.db.set_project_keywords(new_id, f["tagger"].selected_ids())
             card._data = {**(card._data or {}), "id": new_id}
-        QMessageBox.information(self, "Saved", "Projects saved.")

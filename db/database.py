@@ -10,6 +10,7 @@ db/migrations/m1_resume_doc.py on connect().
 
 from __future__ import annotations
 
+import json
 import sqlite3
 from contextlib import contextmanager
 from datetime import date
@@ -81,7 +82,8 @@ CREATE TABLE IF NOT EXISTS education (
 CREATE TABLE IF NOT EXISTS language (
     id                INTEGER PRIMARY KEY AUTOINCREMENT,
     name              TEXT    NOT NULL UNIQUE,
-    proficiency_level TEXT    NOT NULL
+    proficiency_level TEXT    NOT NULL,
+    sort_order        INTEGER NOT NULL DEFAULT 0  -- default order for new resumes
 );
 
 CREATE TABLE IF NOT EXISTS project (
@@ -189,6 +191,41 @@ CREATE TABLE IF NOT EXISTS application_referral (
 """
 
 
+def _require_json(value: str | None, expected: type, what: str) -> None:
+    """Raise ValueError unless ``value`` is JSON text of type ``expected``."""
+    try:
+        parsed = json.loads(value)
+    except (TypeError, ValueError) as e:
+        raise ValueError(f"{what} is not valid JSON: {e}") from None
+    if not isinstance(parsed, expected):
+        kind = "list" if expected is list else "object"
+        raise ValueError(f"{what} must be a JSON {kind}, got {type(parsed).__name__}")
+
+
+def _require_resume_doc(text: str | None) -> None:
+    """A resume document must be a JSON object with an integer doc_version
+    (the full shape is checked by resume.doc.load when it is opened)."""
+    _require_json(text, dict, "resume document")
+    version = json.loads(text).get("doc_version")
+    if isinstance(version, bool) or not isinstance(version, int) or version < 0:
+        raise ValueError(f"resume document has an invalid doc_version: {version!r}")
+
+
+def _link_keywords(db: "Database", table: str, owner_column: str, owner_id: int,
+                   keyword_ids: list[int]) -> None:
+    """Replace one item's keyword links atomically. Duplicate ids are linked
+    once; ids of keywords that no longer exist are skipped."""
+    ids = list(dict.fromkeys(keyword_ids))
+    with db.transaction():
+        db.execute(f"DELETE FROM {table} WHERE {owner_column}=?", (owner_id,))
+        for kw_id in ids:
+            db.execute(
+                f"INSERT INTO {table} ({owner_column}, keyword_id)"
+                " SELECT ?, id FROM keyword WHERE id=?",
+                (owner_id, kw_id),
+            )
+
+
 class Database:
     def __init__(self, db_path: Path):
         self.db_path = db_path
@@ -256,7 +293,8 @@ class Database:
             CREATE TABLE IF NOT EXISTS language (
                 id                INTEGER PRIMARY KEY AUTOINCREMENT,
                 name              TEXT    NOT NULL UNIQUE,
-                proficiency_level TEXT    NOT NULL
+                proficiency_level TEXT    NOT NULL,
+                sort_order        INTEGER NOT NULL DEFAULT 0
             )
             """,
             """
@@ -343,6 +381,19 @@ class Database:
             self.conn.commit()  # suspended inside a transaction() block
         return cur.lastrowid
 
+    def _update_one(self, sql: str, params: tuple) -> None:
+        """Run an ``UPDATE … WHERE id=?`` whose last parameter is the row id.
+
+        Raise LookupError when no row has that id (it was deleted), instead of
+        reporting a save that wrote nothing.
+        """
+        cur = self.conn.execute(sql, params)
+        if cur.rowcount == 0:
+            table = sql.split()[1]
+            raise LookupError(f"{table} {params[-1]!r} not found (deleted?); nothing was saved")
+        if self._tx_depth == 0:
+            self.conn.commit()
+
     @contextmanager
     def transaction(self):
         """Group several writes into one atomic unit.
@@ -392,19 +443,22 @@ class Database:
     def update_contact(
         self, contact_id: int, name: str, email: str, phone: str, location: str
     ) -> None:
-        self.execute(
+        self._update_one(
             "UPDATE contact SET name=?, email=?, phone=?, location=? WHERE id=?",
             (name, email, phone, location, contact_id),
         )
 
     def update_contact_website(self, website_id: int, label: str, url: str) -> None:
-        self.execute(
+        self._update_one(
             "UPDATE contact_website SET label=?, url=? WHERE id=?",
             (label, url, website_id),
         )
 
     def delete_contact_websites(self, contact_id: int) -> None:
         self.execute("DELETE FROM contact_website WHERE contact_id=?", (contact_id,))
+
+    def delete_contact_website(self, website_id: int) -> None:
+        self.execute("DELETE FROM contact_website WHERE id=?", (website_id,))
 
     def add_contact_website(self, contact_id: int, label: str, url: str) -> int:
         return self.execute(
@@ -432,8 +486,15 @@ class Database:
         max_bp: int,
         id: int | None = None,
     ) -> int:
+        if not font_size or font_size <= 0:
+            raise ValueError(f"template font size must be positive, got {font_size!r}")
+        margins = (margin_top, margin_bottom, margin_left, margin_right)
+        if any(m is None or m < 0 for m in margins):
+            raise ValueError(f"template margins must be 0 or more, got {margins!r}")
+        if min_bp is None or max_bp is None or min_bp < 0 or min_bp > max_bp:
+            raise ValueError(f"template bullet range is invalid: min {min_bp!r}, max {max_bp!r}")
         if id:
-            self.execute(
+            self._update_one(
                 """UPDATE resume_template SET name=?, font_family=?, font_size=?,
                    margin_top=?, margin_bottom=?, margin_left=?, margin_right=?,
                    min_bullet_points_per_job=?, max_bullet_points_per_job=?
@@ -494,6 +555,8 @@ class Database:
         pdf_filename_template: str = "{company}_{position}_{date}",
         date_format: str = "YYYY",
     ) -> None:
+        _require_json(section_order, list, "section order")
+        _require_json(sections_enabled, dict, "enabled sections")
         self.execute(
             """INSERT INTO app_settings
                (id, section_order, sections_enabled, default_template_id,
@@ -527,6 +590,12 @@ class Database:
         section_order: str | None,
         sections_enabled: str | None,
     ) -> None:
+        if profile_id is None:
+            raise ValueError("profile settings need a profile id")
+        if section_order is not None:
+            _require_json(section_order, list, "section order")
+        if sections_enabled is not None:
+            _require_json(sections_enabled, dict, "enabled sections")
         self.execute(
             """INSERT INTO profile_settings (profile_id, section_order, sections_enabled)
                VALUES (?, ?, ?)
@@ -544,7 +613,13 @@ class Database:
         return self.fetch_all("SELECT * FROM keyword ORDER BY name")
 
     def add_keyword(self, name: str) -> int:
-        return self.execute("INSERT OR IGNORE INTO keyword (name) VALUES (?)", (name,))
+        """The id of keyword ``name``, created if it doesn't exist yet."""
+        if not isinstance(name, str) or not name.strip():
+            raise ValueError(f"keyword name must be a non-blank string, got {name!r}")
+        existing = self.fetch_one("SELECT id FROM keyword WHERE name=?", (name,))
+        if existing:
+            return existing["id"]
+        return self.execute("INSERT INTO keyword (name) VALUES (?)", (name,))
 
     def delete_keyword(self, keyword_id: int) -> None:
         self.execute("DELETE FROM keyword WHERE id=?", (keyword_id,))
@@ -577,7 +652,7 @@ class Database:
         id: int | None = None,
     ) -> int:
         if id:
-            self.execute(
+            self._update_one(
                 """UPDATE work_experience SET organization_name=?, position_name=?,
                    organization_description=?, organization_website=?,
                    location=?, is_ongoing=?, start_date=?, end_date=? WHERE id=?""",
@@ -628,7 +703,7 @@ class Database:
         id: int | None = None,
     ) -> int:
         if id:
-            self.execute(
+            self._update_one(
                 "UPDATE bullet_point SET text=?, sort_order=? WHERE id=?",
                 (text, sort_order, id),
             )
@@ -640,7 +715,7 @@ class Database:
 
     def update_bullet_text(self, bullet_point_id: int, text: str) -> None:
         """Change only the text (sort order and keyword links untouched)."""
-        self.execute("UPDATE bullet_point SET text=? WHERE id=?", (text, bullet_point_id))
+        self._update_one("UPDATE bullet_point SET text=? WHERE id=?", (text, bullet_point_id))
 
     def delete_bullet_point(self, id: int) -> None:
         self.execute("DELETE FROM bullet_point WHERE id=?", (id,))
@@ -655,15 +730,8 @@ class Database:
     def set_bullet_point_keywords(
         self, bullet_point_id: int, keyword_ids: list[int]
     ) -> None:
-        self.execute(
-            "DELETE FROM bullet_point_keyword WHERE bullet_point_id=?",
-            (bullet_point_id,),
-        )
-        for kw_id in keyword_ids:
-            self.execute(
-                "INSERT OR IGNORE INTO bullet_point_keyword (bullet_point_id, keyword_id) VALUES (?,?)",
-                (bullet_point_id, kw_id),
-            )
+        _link_keywords(self, "bullet_point_keyword", "bullet_point_id",
+                       bullet_point_id, keyword_ids)
 
     # ------------------------------------------------------------------
     # education
@@ -688,7 +756,7 @@ class Database:
         id: int | None = None,
     ) -> int:
         if id:
-            self.execute(
+            self._update_one(
                 """UPDATE education SET degree=?, school=?, school_url=?, location=?, field=?,
                    gpa=?, is_ongoing=?, start_date=?, end_date=? WHERE id=?""",
                 (
@@ -733,20 +801,49 @@ class Database:
         return self.fetch_all("SELECT * FROM language ORDER BY sort_order, name")
 
     def upsert_language(
-        self, name: str, proficiency_level: str, id: int | None = None, sort_order: int = 0
+        self,
+        name: str,
+        proficiency_level: str,
+        id: int | None = None,
+        sort_order: int | None = None,
     ) -> int:
+        """Insert or update a language; returns its id.
+
+        Without ``id`` a language with the same name is updated in place.
+        ``sort_order`` None keeps an existing language's position in the
+        default order and appends a new one at the end.
+        """
+        if id is None:
+            existing = self.fetch_one("SELECT id FROM language WHERE name=?", (name,))
+            id = existing["id"] if existing else None
         if id:
-            self.execute(
-                "UPDATE language SET name=?, proficiency_level=?, sort_order=? WHERE id=?",
-                (name, proficiency_level, sort_order, id),
-            )
+            if sort_order is None:
+                self._update_one(
+                    "UPDATE language SET name=?, proficiency_level=? WHERE id=?",
+                    (name, proficiency_level, id),
+                )
+            else:
+                self._update_one(
+                    "UPDATE language SET name=?, proficiency_level=?, sort_order=? WHERE id=?",
+                    (name, proficiency_level, sort_order, id),
+                )
             return id
+        if sort_order is None:
+            sort_order = self.fetch_one(
+                "SELECT COALESCE(MAX(sort_order), -1) + 1 AS next FROM language"
+            )["next"]
         return self.execute(
-            """INSERT INTO language (name, proficiency_level, sort_order)
-               VALUES (?,?,?)
-               ON CONFLICT(name) DO UPDATE SET proficiency_level=excluded.proficiency_level, sort_order=excluded.sort_order""",
+            "INSERT INTO language (name, proficiency_level, sort_order) VALUES (?,?,?)",
             (name, proficiency_level, sort_order),
         )
+
+    def set_language_order(self, ordered_ids: list[int]) -> None:
+        """Make ``ordered_ids`` the default language order (0, 1, 2, ...)."""
+        with self.transaction():
+            for position, language_id in enumerate(ordered_ids):
+                self.execute(
+                    "UPDATE language SET sort_order=? WHERE id=?", (position, language_id)
+                )
 
     def delete_language(self, id: int) -> None:
         self.execute("DELETE FROM language WHERE id=?", (id,))
@@ -771,7 +868,7 @@ class Database:
         id: int | None = None,
     ) -> int:
         if id:
-            self.execute(
+            self._update_one(
                 """UPDATE project SET name=?, link=?, start_date=?, end_date=?,
                    is_ongoing=?, text=? WHERE id=?""",
                 (name, link, start_date, end_date, int(is_ongoing), text, id),
@@ -793,12 +890,7 @@ class Database:
         return [r["keyword_id"] for r in rows]
 
     def set_project_keywords(self, project_id: int, keyword_ids: list[int]) -> None:
-        self.execute("DELETE FROM project_keyword WHERE project_id=?", (project_id,))
-        for kw_id in keyword_ids:
-            self.execute(
-                "INSERT OR IGNORE INTO project_keyword (project_id, keyword_id) VALUES (?,?)",
-                (project_id, kw_id),
-            )
+        _link_keywords(self, "project_keyword", "project_id", project_id, keyword_ids)
 
     # ------------------------------------------------------------------
     # profiles
@@ -811,7 +903,7 @@ class Database:
         self, name: str, summary: str = "", id: int | None = None
     ) -> int:
         if id:
-            self.execute(
+            self._update_one(
                 "UPDATE profile SET name=?, summary=? WHERE id=?", (name, summary, id)
             )
             return id
@@ -820,7 +912,7 @@ class Database:
         )
 
     def update_profile_summary(self, profile_id: int, summary: str) -> None:
-        self.execute("UPDATE profile SET summary=? WHERE id=?", (summary, profile_id))
+        self._update_one("UPDATE profile SET summary=? WHERE id=?", (summary, profile_id))
 
     def delete_profile(self, id: int) -> None:
         self.execute(
@@ -842,12 +934,7 @@ class Database:
         )
 
     def set_profile_keywords(self, profile_id: int, keyword_ids: list[int]) -> None:
-        self.execute("DELETE FROM profile_keyword WHERE profile_id=?", (profile_id,))
-        for kw_id in keyword_ids:
-            self.execute(
-                "INSERT INTO profile_keyword (profile_id, keyword_id) VALUES (?,?)",
-                (profile_id, kw_id),
-            )
+        _link_keywords(self, "profile_keyword", "profile_id", profile_id, keyword_ids)
 
     # ------------------------------------------------------------------
     # job applications
@@ -890,6 +977,7 @@ class Database:
         referrals: list[dict] | None = None,
     ) -> int:
         """Insert an application with its resume document and referrals, atomically."""
+        _require_resume_doc(resume_doc)
         today = date.today().isoformat()
         with self.transaction():
             app_id = self.execute(
@@ -905,7 +993,8 @@ class Database:
         return app_id
 
     def save_resume_doc(self, application_id: int, resume_doc: str) -> None:
-        self.execute(
+        _require_resume_doc(resume_doc)
+        self._update_one(
             "UPDATE job_application SET resume_doc=?, date_last_updated=? WHERE id=?",
             (resume_doc, date.today().isoformat(), application_id),
         )
@@ -918,7 +1007,7 @@ class Database:
         job_posting_url: str | None,
     ) -> None:
         """Edit the job details; the resume document is not touched."""
-        self.execute(
+        self._update_one(
             """UPDATE job_application SET company_name=?, position_name=?,
                job_posting_url=?, date_last_updated=? WHERE id=?""",
             (company_name, position_name, job_posting_url, date.today().isoformat(),
@@ -926,7 +1015,7 @@ class Database:
         )
 
     def set_resume_pdf_path(self, application_id: int, path: str) -> None:
-        self.execute(
+        self._update_one(
             "UPDATE job_application SET resume_pdf_path=? WHERE id=?", (path, application_id)
         )
 
@@ -1029,7 +1118,7 @@ class Database:
         linkedin_url: str | None = None,
         description: str | None = None,
     ) -> None:
-        self.execute(
+        self._update_one(
             """UPDATE application_referral
                SET name=?, email=?, phone=?, linkedin_url=?, description=?
                WHERE id=?""",

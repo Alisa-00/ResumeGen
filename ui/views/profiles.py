@@ -21,6 +21,8 @@ from ui.widgets import (
     scrollable,
     Card,
     KeywordTagger,
+    duplicate_names,
+    save_atomically,
 )
 
 
@@ -114,6 +116,26 @@ class ProfilesView(QWidget):
         card.deleteLater()
 
     def _save_all(self):
+        names = [card._fields["name"].text().strip() for card, _ in self._cards]
+        if any(not name for name in names):
+            QMessageBox.warning(
+                self, "Missing title",
+                "Every summary needs a target job title. Nothing was saved.",
+            )
+            return
+        dupes = duplicate_names(names)
+        if dupes:
+            QMessageBox.warning(
+                self, "Duplicate titles",
+                "Each target job title can be used once. Used more than once: "
+                + ", ".join(f'"{n}"' for n in dupes) + ". Nothing was saved.",
+            )
+            return
+        tracked = [(card, "_data") for card, _ in self._cards]
+        if save_atomically(self, self.db, self._write_all, "Summaries", tracked):
+            QMessageBox.information(self, "Saved", "Summaries saved.")
+
+    def _write_all(self) -> None:
         for card, _ in self._cards:
             f = card._fields
             name = f["name"].text().strip()
@@ -124,4 +146,3 @@ class ProfilesView(QWidget):
             )
             self.db.set_profile_keywords(new_id, kw_ids)
             card._data = {**(card._data or {}), "id": new_id}
-        QMessageBox.information(self, "Saved", "Summaries saved.")

@@ -80,13 +80,37 @@ def _s(value) -> str:
     return "" if value is None else str(value)
 
 
+# The Templates view's ranges. Values outside them (an old or hand-edited
+# document) are clamped, so the PDF never gets a negative or page-wide margin.
+FONT_SIZE_RANGE = (6.0, 24.0)
+MARGIN_RANGE = (0.0, 60.0)
+DEFAULT_FONT_SIZE = 11.0
+DEFAULT_MARGIN = 8.0
+
+
+def _number(value: object, default: float, lo: float, hi: float,
+            positive: bool = False) -> float:
+    """``value`` clamped to [lo, hi]; the default when unset, not a number, or
+    (``positive``) zero or less."""
+    if isinstance(value, bool):
+        value = None
+    try:
+        number = float(value) if value is not None else default
+    except (TypeError, ValueError):
+        number = default
+    if number != number or (positive and number <= 0):  # NaN, or an unset size
+        number = default
+    return min(max(number, lo), hi)
+
+
 def style_view(style: dict) -> dict:
     """A document's style (template settings) -> the view model's ``style``."""
     font = _s(style.get("font_family")) or "Arial"
     return {
         "fonts": _font_stack(font),
-        "font_size": float(style.get("font_size") or 11.0),
-        **{k: float(style.get(k) or 0.0) for k in
+        "font_size": _number(style.get("font_size"), DEFAULT_FONT_SIZE, *FONT_SIZE_RANGE,
+                             positive=True),
+        **{k: _number(style.get(k), DEFAULT_MARGIN, *MARGIN_RANGE) for k in
            ("margin_top", "margin_bottom", "margin_left", "margin_right")},
     }
 

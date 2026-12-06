@@ -680,14 +680,17 @@ class _DetailsPanel(QWidget):
             else:
                 # Update the referral
                 data = dialog.get_data()
-                self.db.update_application_referral(
-                    referral_id=referral["id"],
-                    name=data["name"],
-                    email=data.get("email"),
-                    phone=data.get("phone"),
-                    linkedin_url=data.get("linkedin_url"),
-                    description=None,
-                )
+                try:
+                    self.db.update_application_referral(
+                        referral_id=referral["id"],
+                        name=data["name"],
+                        email=data.get("email"),
+                        phone=data.get("phone"),
+                        linkedin_url=data.get("linkedin_url"),
+                        description=None,
+                    )
+                except LookupError as e:
+                    QMessageBox.warning(self, "Referral not saved", str(e))
             self._load_referrals()
 
     def set_application(self, app: dict):
@@ -796,9 +799,13 @@ class _DetailsPanel(QWidget):
         if dialog.exec() == QDialog.DialogCode.Accepted:
             data = dialog.get_data()
             # Job details only; the resume document is not touched.
-            self.db.update_application_job_fields(
-                self._app_id, data["company"], data["position"], data["job_url"]
-            )
+            try:
+                self.db.update_application_job_fields(
+                    self._app_id, data["company"], data["position"], data["job_url"]
+                )
+            except LookupError as e:
+                QMessageBox.warning(self, "Application not saved", str(e))
+                return
             # Refresh display
             updated_app = self.db.get_application(self._app_id)
             if updated_app:
