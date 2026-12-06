@@ -5,7 +5,7 @@ Section-kind registry: one Qt-free module per resume section.
 Adding a section is a code-only change (no schema change, no migration):
   1. a resume/sections/<kind>.py module defining KIND (and its item types),
   2. an editor widget in ui/wizard/sections/<kind>.py,
-  3. a block in templates/typst/default.typ,
+  3. a block in templates/typst/default/sections.typ (placed by main.typ),
   4. an entry in REGISTRY below (and the editor registry).
 """
 

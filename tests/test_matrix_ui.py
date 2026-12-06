@@ -14,6 +14,7 @@ so nothing touches the real config or home directory.
 
 from __future__ import annotations
 
+import json
 import os
 import sys
 import tempfile
@@ -97,8 +98,7 @@ def _spin(done, timeout_ms: int = 20_000) -> bool:
 
 def _settled(step) -> None:
     def idle() -> bool:
-        return (step._pdf_bytes is not None and not step._render_in_flight
-                and not step._dirty and not step._render_timer.isActive())
+        return step._pdf_bytes is not None and step.render_loop.idle()
     check(_spin(idle), f"no rendered preview (status: {step._status_lbl.text()})")
     check("Error" not in step._status_lbl.text(), step._status_lbl.text())
 
@@ -665,47 +665,259 @@ add("KeywordsView.add", "max", "field-max (32767) name",
     lambda: check(_keyword_delta(FIELD_MAX) == 1, "not added"))
 
 
+_VIEWS: list = []  # keep views alive while a case uses their widgets
+
+
 def _templates_view(db: Database):
     from ui.views.templates import TemplatesView
-    return TemplatesView(db)
+    view = TemplatesView(db)
+    view.resize(1600, 1000)
+    view.show()
+    _VIEWS[:] = [view]
+    _editor_settled(view.editor)
+    return view
+
+
+def _editor_settled(editor) -> None:
+    check(_spin(lambda: editor.render_loop.idle() and not editor.render_loop.checking()),
+          f"template preview did not settle ({editor.status_lbl.text()})")
 
 
 def _template_values(**values):
+    """Set Layout-tab spin boxes, then Save."""
     db, _ = fixture_db()
     view = _templates_view(db)
-    if not view._cards:
-        view._add_card()
-    f = view._cards[0][0]._fields
+    fields = view.editor.layout_form.fields
     for key, value in values.items():
-        f[key].setValue(value)
+        fields[key].setValue(value)
     DIALOGS.clear()
-    view._save_all()
-    return db, f
+    view.editor.save()
+    return db, fields
 
 
-add("TemplatesView.save_all", "happy", "round trip", lambda: _template_values())
+add("TemplatesView.save", "happy", "round trip", lambda: _template_values())
 
 
-@case("TemplatesView.save_all", "zero", "margins 0 and 0 bullets accepted")
+@case("TemplatesView.save", "zero", "margins 0 and 0 bullets accepted")
 def _():
-    db, _ = _template_values(mt=0, mb=0, ml=0, mr=0, min_bp=0, max_bp=0)
+    db, _ = _template_values(margin_top=0, margin_bottom=0, margin_left=0, margin_right=0,
+                             min_bullet_points_per_job=0, max_bullet_points_per_job=0)
     check(db.get_templates()[0]["margin_top"] == 0, "not saved")
 
 
-na("TemplatesView.save_all", "null", "spin boxes cannot hold None")
-
-
-@case("TemplatesView.save_all", "min", "values below the range are clamped to the minimum")
+@case("TemplatesView.save", "null", "untouched layout / source store NULL")
 def _():
-    db, f = _template_values(font_size=-5, mt=-3)
-    check(f["font_size"].value() == 6 and f["mt"].value() == 0, "not clamped")
+    db, _ = _template_values()
+    row = db.fetch_one("SELECT layout, files FROM resume_template")
+    check(row == {"layout": None, "files": None}, f"stored {row}")
 
 
-@case("TemplatesView.save_all", "max", "values above the range are clamped; min > max refused")
+@case("TemplatesView.save", "min", "values below the range are clamped to the minimum")
 def _():
-    db, f = _template_values(font_size=999, mt=999, min_bp=20, max_bp=1)
-    check(f["font_size"].value() == 24 and f["mt"].value() == 60, "not clamped")
+    db, f = _template_values(font_size=-5, margin_top=-3)
+    check(f["font_size"].value() == 6 and f["margin_top"].value() == 0, "not clamped")
+
+
+@case("TemplatesView.save", "max", "values above the range are clamped; min > max refused")
+def _():
+    db, f = _template_values(font_size=999, margin_top=999, min_bullet_points_per_job=20,
+                             max_bullet_points_per_job=1)
+    check(f["font_size"].value() == 24 and f["margin_top"].value() == 60, "not clamped")
     check(dialogs("warning"), "min > max not refused")
+
+
+def _layout_edit(**options) -> object:
+    """Edit Layout-tab options (text / combo index / bool / number), render."""
+    db, _ = fixture_db()
+    view = _templates_view(db)
+    editor = view.editor
+    for key, value in options.items():
+        widget = editor.layout_form.fields[key]
+        if isinstance(value, str):
+            widget.setText(value)
+        elif isinstance(value, bool):
+            widget.setChecked(value)
+        elif key in ("name_scale",):
+            widget.setValue(value)
+        else:
+            widget.setCurrentIndex(value)
+    _editor_settled(editor)
+    check("Error" not in editor.status_lbl.text(), editor.status_lbl.text())
+    return editor
+
+
+@case("TemplateEditor.edit_layout", "happy", "every option changed: renders, ATS checked")
+def _():
+    editor = _layout_edit(paper=1, date_position=1, skills_style=1, bullet=2, contact_align=1,
+                          heading_upper=False, heading_rule=False, contact_separator="·",
+                          **{"label:summary": "Profile"})
+    check(editor.ats_bar.state() in ("pass", "warn"), editor.ats_bar.text())
+
+
+@case("TemplateEditor.edit_layout", "zero", "every heading label emptied: no headings, fail")
+def _():
+    editor = _layout_edit(**{f"label:{k}": "" for k in
+                             ("experience", "education", "languages", "projects", "keywords")})
+    check(editor.ats_bar.state() == "fail", editor.ats_bar.text())
+    check("standard-headings" in editor._report.rule_ids(), "no standard-headings finding")
+
+
+na("TemplateEditor.edit_layout", "null", "text fields and combos cannot hold None")
+
+
+@case("TemplateEditor.edit_layout", "min", "name size 1.0 (the spin box minimum and below)")
+def _():
+    editor = _layout_edit(name_scale=0.1)
+    check(editor.layout_form.fields["name_scale"].value() == 1.0, "not clamped")
+
+
+@case("TemplateEditor.edit_layout", "max", "field-max labels / separator capped; scale 2.5")
+def _():
+    editor = _layout_edit(name_scale=99.0, contact_separator=FIELD_MAX,
+                          **{"label:experience": FIELD_MAX})
+    layout = editor.template()["layout"]
+    check(len(layout["heading_labels"]["experience"]) <= 40, "label not capped")
+    check(len(layout["contact_separator"]) <= 3 and layout["name_scale"] == 2.5, f"{layout}")
+
+
+def _source_edit(text: str | None = None, file: str = "main.typ") -> object:
+    """Customize the source and replace one file's text, render."""
+    db, _ = fixture_db()
+    view = _templates_view(db)
+    editor = view.editor
+    editor.source_view.customize()
+    if text is not None:
+        editor.source_view.select_file(file)
+        editor.source_view.editor.setPlainText(text)
+    _editor_settled(editor)
+    return editor
+
+
+@case("TemplateEditor.edit_source", "happy", "customized source renders like the built-in")
+def _():
+    editor = _source_edit()
+    check(editor.ats_bar.state() == "pass", editor.ats_bar.text())
+
+
+@case("TemplateEditor.edit_source", "zero", "empty main.typ: renders, nothing readable -> fail")
+def _():
+    editor = _source_edit("")
+    check(editor.ats_bar.state() == "fail", editor.ats_bar.text())
+    check("text-extractable" in editor._report.rule_ids(), f"{editor._report.rule_ids()}")
+
+
+na("TemplateEditor.edit_source", "null", "a text editor cannot hold None")
+
+
+@case("TemplateEditor.edit_source", "min", "one character in main.typ")
+def _():
+    editor = _source_edit("x")
+    check(editor._pdf_bytes is not None and not editor.source_view.error_text(), "not rendered")
+
+
+@case("TemplateEditor.edit_source", "max", "a file past 256 KiB renders but is refused at Save")
+def _():
+    from templates.files import MAX_FILE_BYTES
+    editor = _source_edit("//" + "x" * MAX_FILE_BYTES + "\n", file="theme.typ")
+    DIALOGS.clear()
+    check(not editor.save() and dialogs("warning"), "an oversized file was saved")
+
+
+def _add_files(*names: str) -> tuple[object, str]:
+    db, _ = fixture_db()
+    view = _templates_view(db)
+    source = view.editor.source_view
+    source.customize()
+    error = ""
+    for name in names:
+        error = source.add_file(name)
+    return source, error
+
+
+add("TemplateEditor.add_file", "happy", "parts/header.typ added and opened",
+    lambda: check(_add_files("parts/header.typ")[0].current_file() == "parts/header.typ",
+                  "not opened"))
+
+
+@case("TemplateEditor.add_file", "zero", "empty name: inline error, nothing added")
+def _():
+    source, error = _add_files("")
+    check(error and not source.name_error.isHidden(), "no inline error")
+    check(len(source.files()) == 3, "a file was added")
+
+
+na("TemplateEditor.add_file", "null", "a text field cannot hold None")
+
+
+@case("TemplateEditor.add_file", "min", "one-letter name accepted; unsafe names refused")
+def _():
+    source, error = _add_files("a.typ")
+    check(not error and "a.typ" in source.files(), error)
+    for bad in ("../a.typ", "/a.typ", "a\\b.typ", "a.exe"):
+        check(source.add_file(bad), f"{bad} accepted")
+
+
+@case("TemplateEditor.add_file", "max", "the 21st file / a field-max name refused inline")
+def _():
+    source, error = _add_files(*(f"f{i}.typ" for i in range(17)))
+    check(not error and len(source.files()) == 20, f"{len(source.files())} files: {error}")
+    check(source.add_file("one-too-many.typ"), "a 21st file was added")
+
+
+def _picked(name: str = "Picked", pick=None):
+    """A resume editor; pick a new template (or ``pick(db)``'s id)."""
+    db, profile_id = fixture_db()
+    template_id = db.upsert_template(name, "Arial", 10, 8, 8, 8, 8, 2, 5)
+    step = _step(db, profile_id)
+    _settled(step)
+    DIALOGS.clear()
+    target = pick(db) if pick is not None else template_id
+    before = json.dumps(step._doc)
+    changed = step.pick_template(target)
+    return step, changed, before
+
+
+@case("StepPreview.pick_template", "happy", "origin + main take the template; re-renders")
+def _():
+    step, changed, _ = _picked()
+    _settled(step)
+    style = step._doc["main"]["style"]
+    check(changed and style["template_name"] == "Picked" and style["font_size"] == 10, f"{style}")
+    check(step._doc["origin"]["style"]["template_id"] == style["template_id"], "origin not set")
+
+
+@case("StepPreview.pick_template", "zero", "id 0: refused with a warning, doc unchanged")
+def _():
+    step, changed, before = _picked(pick=lambda db: 0)
+    check(not changed and json.dumps(step._doc) == before, "doc changed")
+    check(dialogs("warning"), "no warning")
+
+
+@case("StepPreview.pick_template", "null", "a resume without template_id shows the default")
+def _():
+    from ui.wizard.template_picker import DEFAULT_LABEL
+    db, profile_id = fixture_db()
+    db.execute("UPDATE app_settings SET default_template_id=NULL")
+    step = _step(db, profile_id)
+    check(step._template_picker.currentText() == DEFAULT_LABEL, step._template_picker.currentText())
+
+
+@case("StepPreview.pick_template", "min", "id -1 refused; the current one is a no-op")
+def _():
+    step, changed, before = _picked(pick=lambda db: -1)
+    check(not changed and json.dumps(step._doc) == before, "doc changed")
+    current = step._doc["main"]["style"].get("template_id")
+    check(not step.pick_template(current), "picking the current template changed it")
+
+
+@case("StepPreview.pick_template", "max", "100k-char template name shown; past int64 refused")
+def _():
+    step, changed, _ = _picked(name=core.LONG)
+    check(changed and step._template_picker.currentText() == core.LONG, "name not shown")
+    try:
+        step.pick_template(core.PAST_MAX)
+    except core.PAST_INT64_OK:
+        pass
 
 
 def _settings_view(db: Database):

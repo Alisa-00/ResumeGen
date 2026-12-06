@@ -255,6 +255,11 @@ class AppWindow(QMainWindow):
             # skip this apply — the next sync trigger will re-fetch and apply.
             print("[SYNC] pull: wizard open, deferring snapshot apply")
             return
+        if self._unsaved_view() is not None:
+            # Same for a view holding unsaved edits (the template editor):
+            # reload_views would rebuild it and drop them.
+            print("[SYNC] pull: unsaved edits in a view, deferring snapshot apply")
+            return
         meta, db_bytes = fetched
 
         if self.engine.cfg.last_synced_seq == 0:
@@ -287,9 +292,36 @@ class AppWindow(QMainWindow):
         print(f"[SYNC] adopted server snapshot seq {meta.seq}")
 
     def _on_nav_change(self, row: int):
+        current = self._content_stack.currentIndex()
+        if row != current and not self._may_leave(self._content_stack.currentWidget()):
+            self._nav.blockSignals(True)  # stay: the user cancelled
+            self._nav.setCurrentRow(current)
+            self._nav.blockSignals(False)
+            return
         if self._main_stack.currentIndex() == 1:
             self._close_wizard()
         self._content_stack.setCurrentIndex(row)
+
+    @staticmethod
+    def _may_leave(view: QWidget | None) -> bool:
+        """A view with unsaved edits asks Save / Discard / Cancel first."""
+        leave = getattr(view, "maybe_leave", None)
+        return leave() if leave is not None else True
+
+    def _unsaved_view(self) -> QWidget | None:
+        for index in range(self._content_stack.count()):
+            view = self._content_stack.widget(index)
+            unsaved = getattr(view, "has_unsaved_changes", None)
+            if unsaved is not None and unsaved():
+                return view
+        return None
+
+    def closeEvent(self, event):
+        view = self._unsaved_view()
+        if view is not None and not self._may_leave(view):
+            event.ignore()
+            return
+        super().closeEvent(event)
 
     def _open_wizard(self, application_id: int | None, clone_from: int | None = None):
         from ui.wizard.wizard import WizardWidget

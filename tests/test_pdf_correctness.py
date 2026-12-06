@@ -6,13 +6,15 @@ tools/perf_fixtures.py. No pytest needed; uses QtPdf to inspect the output.
 Run:  uv run python tests/test_pdf_correctness.py
 
 Checks (both fixtures):
-  - every page is A4
+  - every page is A4 (US Letter when the template picks it)
   - text extracts in document order (what ATS parsers rely on)
   - every contact/org/school/project URL is a clickable link
   - every font is embedded
   - user text is literal: markup-like input cannot inject Typst markup
   - margins (0 mm, small, asymmetric) are honoured on EVERY page: visible text
     stays inside them and reaches the left margin
+  - the same reading order, links and margins hold for US Letter paper and for
+    non-default layout options (labels, dates below, skills as a list)
 Reported, not asserted:
   - font families used when the chosen font is missing (fontconfig fallback)
 """
@@ -25,7 +27,6 @@ import os
 import re
 import sys
 import tempfile
-import unicodedata
 import zlib
 from functools import cache
 from pathlib import Path
@@ -39,17 +40,37 @@ from PySide6.QtCore import QBuffer, QByteArray, QIODevice, QModelIndex  # noqa: 
 from PySide6.QtGui import QGuiApplication  # noqa: E402
 from PySide6.QtPdf import QPdfDocument, QPdfLinkModel  # noqa: E402
 
+from ats.facts import normalize as _norm  # noqa: E402
 from db.database import Database  # noqa: E402
+from pdf.extract import pdf_facts  # noqa: E402
 from resume import doc as resume_doc  # noqa: E402
 from resume.render import render_main  # noqa: E402
 from tools.perf_fixtures import SIZES, build_fixture  # noqa: E402
 
 A4_PT = (595.28, 841.89)
+LETTER_PT = (612.0, 792.0)
+CUSTOM_LAYOUT = {
+    "heading_labels": {"experience": "Work History", "keywords": "Core Skills",
+                       "summary": "Profile"},
+    "heading_upper": False,
+    "heading_rule": False,
+    "contact_align": "left",
+    "contact_separator": "·",
+    "date_position": "below",
+    "skills_style": "list",
+    "bullet": "–",
+}
+# name -> (layout options, page size)
+LAYOUT_CASES = {"us-letter": ({"paper": "us-letter"}, LETTER_PT),
+                "custom": (CUSTOM_LAYOUT, A4_PT)}
 MM = 72 / 25.4
 INJECTION = "#set page(width: 1pt) *bold* $x^2$ [x](y) <b>tag</b> {{ jinja }} \\ #"
 # (top, bottom, left, right) in mm
 MARGIN_CASES = [(0, 0, 0, 0), (2, 2, 2, 2), (3, 10, 5, 12)]
 MARGIN_TOL_MM = 0.2  # glyph side bearings
+# Ink left of the text origin: with dates below the title, a line can start
+# with "Jan", and Noto Sans "J" overhangs its origin by ~0.4 mm at that size.
+OVERHANG_TOL_MM = 0.5
 FIRST_LINE_MAX_MM = 4.0  # first baseline sits within this of the top margin
 
 _app = QGuiApplication.instance() or QGuiApplication(sys.argv)
@@ -79,8 +100,9 @@ def _fixture(size: str, font: str = "Noto Sans", margins: tuple | None = None):
     return fx
 
 
-def _render_fixture(fx, first_bullet: str | None = None) -> bytes:
-    """Render the fixture's resume document (optionally editing one bullet).
+def _render_fixture(fx, first_bullet: str | None = None, layout: dict | None = None) -> bytes:
+    """Render the fixture's resume document (optionally editing one bullet,
+    or with the template's layout options replaced by ``layout``).
 
     Margins come from the document's style, snapshotted from the template
     when the fixture was built, so _fixture() rebuilds the doc after changing them.
@@ -89,6 +111,8 @@ def _render_fixture(fx, first_bullet: str | None = None) -> bytes:
     if first_bullet is not None:
         experience = next(s for s in main["sections"] if s["kind"] == "experience")
         experience["items"][0]["bullets"][0]["text"] = first_bullet
+    if layout is not None:
+        main["style"]["layout"] = layout
     return render_main(json.dumps(main))
 
 
@@ -103,12 +127,9 @@ def _load(pdf: bytes) -> QPdfDocument:
     return doc
 
 
-def _norm(text: str) -> str:
-    return re.sub(r"\s+", " ", unicodedata.normalize("NFKC", text)).strip()
-
-
-def _text(doc: QPdfDocument) -> str:
-    return _norm(" ".join(doc.getAllText(p).text() for p in range(doc.pageCount())))
+def _text(pdf: bytes) -> str:
+    """The PDF's text as the ATS checker reads it (pdf/extract.py), normalized."""
+    return _norm(" ".join(pdf_facts(pdf).pages))
 
 
 def _links(doc: QPdfDocument) -> set[str]:
@@ -183,7 +204,7 @@ def test_a4_pages() -> None:
 def test_text_in_reading_order() -> None:
     for size in SIZES:
         fx = _fixture(size)
-        text = _text(_load(_render_fixture(fx)))
+        text = _text(_render_fixture(fx))
         pos = 0
         for want in fx.expected_in_order:
             idx = text.find(_norm(want), pos)
@@ -210,10 +231,10 @@ def test_fonts_embedded() -> None:
 
 def test_user_text_is_literal() -> None:
     fx = _fixture("typical")
-    doc = _load(_render_fixture(fx, INJECTION))
-    sz = doc.pagePointSize(0)
+    pdf = _render_fixture(fx, INJECTION)
+    sz = _load(pdf).pagePointSize(0)
     assert abs(sz.width() - A4_PT[0]) < 1, f"injected page width {sz.width()}"
-    text = _text(doc)
+    text = _text(pdf)
     assert _norm(INJECTION) in text, f"injection text altered: {text[:400]!r}"
 
 
@@ -237,6 +258,54 @@ def test_margins_on_every_page() -> None:
             lefts.append(left)
         assert min(lefts) <= want_left + 1.0, \
             f"margins {margins}: text never reaches the left margin ({min(lefts):.1f} mm)"
+
+
+def test_layout_cases_page_size_order_and_links() -> None:
+    for name, (layout, page) in LAYOUT_CASES.items():
+        for size in SIZES:
+            fx = _fixture(size)
+            pdf = _render_fixture(fx, layout=layout)
+            doc = _load(pdf)
+            for p in range(doc.pageCount()):
+                sz = doc.pagePointSize(p)
+                assert abs(sz.width() - page[0]) < 1 and abs(sz.height() - page[1]) < 1, \
+                    f"{name}/{size} page {p} is {sz.width():.1f}x{sz.height():.1f}pt"
+            text, pos = _text(pdf), 0
+            for want in fx.expected_in_order:
+                idx = text.find(_norm(want), pos)
+                assert idx >= 0, f"{name}/{size}: {want!r} missing or out of order"
+                pos = idx + 1
+            missing = [u for u in fx.expected_links if u not in _links(doc)]
+            assert not missing, f"{name}/{size}: links not clickable: {missing}"
+    custom = _text(_render_fixture(_fixture("typical"), layout=CUSTOM_LAYOUT))
+    for label in ("Profile", "Work History", "Core Skills"):
+        assert _norm(label) in custom, f"heading label {label!r} not printed"
+    assert "EXPERIENCE" not in _text(_render_fixture(_fixture("typical"), layout=CUSTOM_LAYOUT))
+
+
+def test_layout_cases_margins_on_every_page() -> None:
+    margins = MARGIN_CASES[-1]
+    for name, (layout, _page) in LAYOUT_CASES.items():
+        doc = _load(_render_fixture(_fixture("large", margins=margins), layout=layout))
+        want_top, want_bottom, want_left, want_right = margins
+        for page in range(doc.pageCount()):
+            top, bottom, left, right = _visible_text_box(doc, page)
+            where = f"{name} page {page + 1}"
+            assert top >= want_top - MARGIN_TOL_MM, f"{where}: text {top:.1f} mm from top"
+            assert top <= want_top + FIRST_LINE_MAX_MM, f"{where}: top margin ignored?"
+            assert bottom >= want_bottom - MARGIN_TOL_MM, f"{where}: {bottom:.1f} mm from bottom"
+            assert left >= want_left - OVERHANG_TOL_MM, f"{where}: {left:.1f} mm from left"
+            assert right >= want_right - MARGIN_TOL_MM, f"{where}: {right:.1f} mm from right"
+
+
+def test_layout_strings_are_literal() -> None:
+    """Heading labels and the separator are data, never markup."""
+    layout = {"heading_labels": {"experience": "#set page(width: 1pt) *x*"},
+              "contact_separator": "#[]", "heading_upper": False}
+    pdf = _render_fixture(_fixture("typical"), layout=layout)
+    assert abs(_load(pdf).pagePointSize(0).width() - A4_PT[0]) < 1
+    text = _text(pdf)
+    assert _norm("#set page(width: 1pt) *x*") in text and "#[]" in text, text[:300]
 
 
 # ── reports (informational) ───────────────────────────────────────────

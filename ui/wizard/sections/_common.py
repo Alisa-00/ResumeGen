@@ -223,6 +223,12 @@ class SubItem(QWidget):
     def _toggle(self):
         toggle_expand(self._expand_btn, self._body, "▼ Edit", "▶ Edit")
 
+    def expand(self) -> None:
+        """Open the body (no-op when it is already open)."""
+        if self._body.isHidden():
+            self._body.setVisible(True)
+            self._expand_btn.setText("▼ Edit")
+
     def add_body_row(self, label: str, widget: QWidget) -> None:
         row = QHBoxLayout()
         lbl = QLabel(label)
@@ -368,8 +374,10 @@ class SectionRow(QWidget):
         return self._body.isVisible()
 
     def expand(self) -> None:
-        if self.checkbox.isChecked() and not self._body.isVisible():
-            self._toggle()
+        """Open the editor body of an enabled section (no-op when open)."""
+        if self.checkbox.isChecked() and self._body.isHidden():
+            self._body.setVisible(True)
+            self._expand_btn.setText("▼ Edit")
 
     def _on_check_changed(self, *_args, notify: bool = True):
         enabled = self.checkbox.isChecked()

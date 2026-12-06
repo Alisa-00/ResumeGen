@@ -5,7 +5,7 @@ Shared types and helpers for the section-kind registry (Qt-free).
 A *section kind* (contact, experience, ...) knows how to snapshot its library
 rows into a document's ``origin``, build the default ``main`` section, and turn
 a ``main`` section into the slice of the Typst view model that
-templates/typst/default.typ reads.
+the built-in template (templates/typst/default/) reads.
 
 An *item type* (an experience header, one bullet, a website, ...) is one node
 that can be reset to its origin copy or promoted ("saved to library"). Item
@@ -14,6 +14,7 @@ types are found by ``(kind, origin_id)``; a bullet within its parent experience.
 
 from __future__ import annotations
 
+import copy
 import uuid
 from collections.abc import Callable, Iterator
 from dataclasses import dataclass
@@ -39,7 +40,10 @@ def s(value) -> str:
 
 
 def main_value(value):
-    """Library value as stored in a main node: NULL becomes ''."""
+    """Library value as stored in a main node: NULL becomes ''. Containers
+    (a style's layout / files) are copied, never shared with origin."""
+    if isinstance(value, (dict, list)):
+        return copy.deepcopy(value)
     return "" if value is None else value
 
 

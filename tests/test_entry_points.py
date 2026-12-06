@@ -28,7 +28,7 @@ ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(ROOT))
 
 from PySide6.QtCore import QEventLoop, QTimer  # noqa: E402
-from PySide6.QtWidgets import QApplication  # noqa: E402
+from PySide6.QtWidgets import QApplication, QMessageBox  # noqa: E402
 
 from db.database import Database  # noqa: E402
 from resume import doc as resume_doc  # noqa: E402
@@ -84,8 +84,7 @@ def _step2(wizard: WizardWidget) -> StepPreview:
 
 def _rendered(step: StepPreview) -> None:
     def idle() -> bool:
-        return (step._pdf_bytes is not None and not step._render_in_flight
-                and not step._dirty and not step._render_timer.isActive())
+        return step._pdf_bytes is not None and step.render_loop.idle()
     assert _spin(idle), f"no rendered preview (status: {step._status_lbl.text()})"
     assert "Error" not in step._status_lbl.text(), step._status_lbl.text()
 
@@ -383,6 +382,134 @@ def test_library_language_order_is_the_default() -> None:
     names = _language_names(db.get_languages())
     assert names == [*moved[:-1], "Italian", moved[-1]], names
     view.close()
+
+
+# ── ATS bar and panel ─────────────────────────────────────────────────
+
+
+def _checked(step: StepPreview) -> None:
+    _rendered(step)
+    assert _spin(lambda: not step.render_loop.checking()), "no ATS report"
+
+
+def test_ats_bar_email_and_show() -> None:
+    from ui.wizard.sections.contact import ContactEditor
+
+    db, profile_id = _fixture()
+    step = _new_step(db, profile_id)
+    _checked(step)
+    assert step.ats_bar.state() in ("pass", "warn"), step.ats_bar.text()
+    email = step.findChildren(ContactEditor)[0]._fields["email"]
+
+    email.setText("")
+    _checked(step)
+    assert step.ats_bar.state() == "fail", step.ats_bar.text()
+    assert "Email missing" in step.ats_bar.text()
+    rows = [r for r in step.ats_panel.rows() if r.finding.rule_id == "contact-email"]
+    assert rows and not rows[0].show_btn.isHidden() and rows[0].tag.text() == "Resume"
+
+    contact = next(r for r in step._section_list.rows() if r.key == "contact")
+    assert not contact.is_expanded()
+    step._frame.show_panel(True)
+    rows[0].show_btn.click()
+    assert contact.is_expanded(), "Show expands Contact"
+    assert email.hasFocus() or step.focusWidget() is email
+
+    email.setText("alex@example.com")
+    _checked(step)
+    assert step.ats_bar.state() in ("pass", "warn"), step.ats_bar.text()
+    assert not [r for r in step.ats_panel.rows() if r.finding.severity == "fail"]
+    step.close()
+
+
+def test_ats_show_expands_bullet_and_its_job() -> None:
+    from ats import Location
+    from ui.wizard.sections.experience import ExperienceItem
+
+    db, profile_id = _fixture()
+    step = _new_step(db, profile_id)
+    job_widget = step.findChildren(ExperienceItem)[1]
+    bullet = job_widget.node["bullets"][0]
+    assert job_widget._body.isHidden()
+    step.show_location(Location("experience", bullet["uid"], "text"))
+    experience = next(r for r in step._section_list.rows() if r.key == "experience")
+    assert experience.is_expanded() and not job_widget._body.isHidden()
+    item = next(b for b in step.findChildren(BulletItem) if b.node is bullet)
+    assert step.focusWidget() is item.edit
+    step.close()
+
+
+# ── template picker ───────────────────────────────────────────────────
+
+
+def test_template_picker() -> None:
+    db, profile_id = _fixture()
+    default_id = db.get_settings()["default_template_id"]
+    picked = db.upsert_template("Journey", "Noto Sans", 7, 8, 8, 8, 8, 2, 5,
+                                layout={"heading_labels": {"experience": "My Journey"}})
+    step = _new_step(db, profile_id)
+    picker = step._template_picker
+    assert picker.count() == 1 and picker.itemData(0) == default_id, "listed before opening"
+    picker.load_choices()
+    assert {picker.itemData(i) for i in range(picker.count())} == {default_id, picked}
+    first_pdf = step._pdf_bytes
+
+    assert step.pick_template(picked)
+    style, origin = step._doc["main"]["style"], step._doc["origin"]["style"]
+    assert style["template_id"] == origin["template_id"] == picked
+    assert style["layout"] == origin["layout"] == {"heading_labels": {"experience": "My Journey"}}
+    assert style["font_size"] == 7 and style["date_format"] == origin["date_format"]
+    assert picker.currentText() == "Journey"
+    _checked(step)
+    assert step._pdf_bytes != first_pdf, "no re-render"
+    found = [r for r in step.ats_panel.rows() if r.finding.rule_id == "standard-headings"]
+    assert found and found[0].tag.text() == "Template 'Journey'", [r.tag.text() for r in found]
+    assert "Template picker" in found[0].hint.text(), "template hint names where to act"
+    size = next(r for r in step.ats_panel.rows() if r.finding.rule_id == "font-size")
+    size.show_btn.click()
+    assert step.focusWidget() is picker, "Show on a template setting focuses the picker"
+    step._flush_pending_save()
+    app_id = step.application_id
+    step.close()
+
+    wizard = WizardWidget(db, db.db_path, application_id=app_id)
+    reopened = _step2(wizard)
+    _rendered(reopened)
+    assert reopened._doc["main"]["style"]["template_id"] == picked, "pick lost on reopen"
+    assert reopened._template_picker.currentText() == "Journey"
+
+    db.upsert_template("Journey 2", "Noto Sans", 12, 8, 8, 8, 8, 2, 5, id=picked)
+    db.execute("UPDATE resume_template SET font_size=9 WHERE id=?", (default_id,))
+    reopened._refresh_from_library()
+    style = reopened._doc["main"]["style"]
+    assert style["template_id"] == picked and style["font_size"] == 12, \
+        "Refresh did not track the picked template"
+    assert style["layout"] == {} and reopened._template_picker.currentText() == "Journey 2"
+    _rendered(reopened)
+    wizard.deleteLater()
+
+
+def test_template_picker_deleted_template() -> None:
+    db, profile_id = _fixture()
+    picked = db.upsert_template("Gone soon", "Noto Sans", 10, 8, 8, 8, 8, 2, 5)
+    step = _new_step(db, profile_id)
+    assert step.pick_template(picked)
+    db.delete_template(picked)
+    step._template_picker.load_choices()
+    assert step._template_picker.currentText() == "Gone soon (deleted)"
+    assert step._doc["main"]["style"]["template_id"] == picked, "the resume keeps its style"
+    other = db.upsert_template("Other", "Arial", 11, 8, 8, 8, 8, 2, 5)
+    db.delete_template(other)
+    warned: list[str] = []
+    real = QMessageBox.warning
+    QMessageBox.warning = staticmethod(lambda _p, title, text, *a, **k: warned.append(text))
+    try:
+        assert not step.pick_template(other), "a deleted template was picked"
+    finally:
+        QMessageBox.warning = real
+    assert warned and "no longer exists" in warned[0], warned
+    assert step._doc["main"]["style"]["template_id"] == picked
+    step.close()
 
 
 # ── applications view ─────────────────────────────────────────────────

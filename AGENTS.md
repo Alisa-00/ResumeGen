@@ -8,7 +8,9 @@ ResumeGen is a PySide6 desktop application that lets users maintain a master dat
 
 - **UI Framework**: PySide6 (Qt for Python)
 - **Database**: SQLite (local, private storage)
-- **Templating / PDF Generation**: Typst via `typst-py` (`templates/typst/default.typ`)
+- **Templating / PDF Generation**: Typst via `typst-py` (built-in template in
+  `templates/typst/default/`; user templates can carry their own source)
+- **ATS checker**: local, offline checks on every rendered PDF (`ats/`)
 
 ---
 
@@ -34,6 +36,9 @@ uv run python tests/test_preview_scheduling.py  # preview render/save scheduling
 uv run python tests/test_entry_points.py      # wizard: new / open / clone, item controls, refresh
 uv run python tests/test_matrix.py --quiet    # edge-value matrix: every call x happy/zero/null/min/max
 uv run python tests/test_matrix_ui.py --quiet # same for user actions (Qt, offscreen)
+uv run python tests/test_ats.py               # ATS rules, report, offline guard (no Qt)
+uv run python tests/test_ats_pdf.py           # ATS checker on rendered PDFs (QtPdf, offscreen)
+uv run python tests/test_template_editor.py   # template editor (offscreen)
 ```
 
 ### Adding Tests (Recommended)
@@ -216,27 +221,42 @@ resumegen/
 ├── db/
 │   ├── database.py      # SQLite interface
 │   └── migrations/      # one-off migrations (m1_resume_doc: 0.x overrides → resume_doc)
+├── ats/                 # ATS checker: Qt-free, no I/O, no network (see "ATS checker")
+│   ├── __init__.py      # check(inp) -> Report
+│   ├── model.py         # Finding, Location, Report
+│   ├── facts.py         # PdfFacts, TypstFacts, CheckInput, normalize(), required_strings()
+│   ├── headings.py      # standard section heading synonyms
+│   └── rules/           # RULES registry: parse.py, template.py, content.py
 ├── ui/
 │   ├── ui.py           # Main window, navigation
 │   ├── widgets.py      # Reusable UI components
+│   ├── render_loop.py  # RenderLoop: latest-wins preview render, then the ATS check
+│   ├── editor_frame.py # header + ATS bar + findings panel + editor | preview (both editors)
+│   ├── ats/            # AtsBar (verdict line), AtsPanel (findings, Show)
+│   ├── template_editor/ # TemplateEditor: Layout / Source tabs, model (Qt-free)
 │   ├── views/          # View widgets for each section
 │   │   ├── contact.py
 │   │   ├── experience.py
 │   │   ├── education.py
+│   │   ├── templates.py  # template list + TemplateEditor
 │   │   └── ...
 │   └── wizard/          # Application wizard
 │       ├── step_preview.py   # editor: scheduling, save, download, refresh
+│       ├── template_picker.py # the resume's "Template:" combo
 │       └── sections/         # one editor widget per section kind (+ _common, _controls)
 ├── resume/
-│   ├── doc.py          # resume document: build, load, promote, refresh
-│   ├── render.py       # main → view model → PDF (worker thread, no DB)
+│   ├── doc.py          # resume document: build, load, promote, refresh, use_template
+│   ├── render.py       # main → view model → PDF (worker thread, no DB); check_rendered()
+│   ├── sample.py       # synthetic "Alex Example" resume (template editor preview)
 │   └── sections/       # section-kind registry, one Qt-free module per kind
 ├── pdf/
-│   ├── typst_engine.py # view model → PDF bytes via Typst; style_view() font stack
+│   ├── typst_engine.py # view model → PDF via Typst; style_view(), layout_view()
+│   ├── extract.py      # PDF → page text for the ATS checker (QtPdf, worker thread)
 │   └── display.py      # PDF preview
 ├── templates/
 │   ├── templates.py    # format_date()
-│   └── typst/          # Typst resume template (default.typ)
+│   ├── files.py        # template files: validate, offline guard, on-disk cache
+│   └── typst/default/  # built-in template: main.typ, theme.typ, sections.typ
 └── requirements.txt
 ```
 
@@ -289,8 +309,10 @@ Code only: no column, no migration.
    `ItemType`s (reset / diff / promote), exposed as `KIND`.
 2. `ui/wizard/sections/<kind>.py`: an editor built from `(section, ctx)` that
    writes into the section dict and calls `ctx.changed()`.
-3. A block in `templates/typst/default.typ` (and its empty value in
-   `resume/render.py:_empty_view`).
+3. A block in `templates/typst/default/sections.typ`, placed by the section
+   loop in `main.typ` (and its empty value in `resume/render.py:_empty_view`).
+   If the kind has a heading, add it to `LAYOUT_DEFAULTS["heading_labels"]`
+   (`pdf/typst_engine.py`) and to `ats/headings.py`.
 4. Register it in `resume/sections/__init__.py:REGISTRY` and
    `ui/wizard/sections/__init__.py:EDITORS`.
 
@@ -303,13 +325,100 @@ Code only: no column, no migration.
 
 ### Modifying the Resume Template
 
-Edit `templates/typst/default.typ`. All data arrives as one JSON string in
-`sys.inputs.data`, built by `resume/render.py:view_model()` from the document's
-`main` (each section kind's `to_view`, plus `pdf/typst_engine.py:style_view()`).
-Insert values as data (`#x`, `[#x]`), never
-by building markup strings, so user text can't inject Typst markup. Page margins
-come from the `resume_template` settings and apply to every page; 0 mm is
-supported. Run `tests/test_pdf_correctness.py` after changes.
+The built-in template is `templates/typst/default/`: `main.typ` (entry: page
+setup, the section loop), `theme.typ` (data, colours, shared pieces such as
+`section()` and `entry-header`) and `sections.typ` (one block per section
+kind). All data arrives as one JSON string in `sys.inputs.data`, built by
+`resume/render.py:view_model()` from the document's `main` (each section kind's
+`to_view`, plus `pdf/typst_engine.py:style_view()`). Insert values as data
+(`#x`, `[#x]`), never by building markup strings, so user text can't inject
+Typst markup. Page margins come from the template's settings and apply to every
+page; 0 mm is supported.
+
+Layout options (`style.layout`) are read with `opt(key, default)`, so data
+without them still renders. **With default options the PDF must stay
+byte-identical** to before (apart from its timestamps / IDs): existing
+templates and documents rely on it. Run `tests/test_pdf_correctness.py` and
+`tests/test_ats_pdf.py` after changes.
+
+### Templates
+
+A template is a `resume_template` row: font, size, margins, bullet range, plus
+(1.1) `layout` (JSON object; NULL = defaults) and `files` (JSON
+`{relative path: source}`; NULL = the built-in source). `Database.get_template`
+parses both; `upsert_template(..., layout=, files=)` validates `files`.
+
+- **Layout options contract** (`pdf/typst_engine.py:LAYOUT_DEFAULTS`,
+  `layout_view()`): `paper`, `heading_labels` (per kind, ≤ 40 chars; an empty
+  label = no heading), `heading_upper`, `heading_rule`, `accent`, `name_scale`,
+  `contact_align`, `contact_separator` (≤ 3 chars), `date_position`,
+  `skills_style`, `bullet`. `layout_view` fills every key, drops unknown ones and
+  replaces bad values, so templates always see a complete, valid set. The
+  defaults reproduce the original PDF. Strings are data, never markup.
+- **Multi-file sources** (`templates/files.py`): `main.typ` is the entry; names
+  match `^[A-Za-z0-9_-]+(/[A-Za-z0-9_-]+)*\.[a-z]+$` with an allowed suffix; at
+  most 20 files of 256 KiB each (`validate_files`).
+- **Path-only compile**: Typst compiles from a directory (`query` needs it).
+  A custom file set is materialized into the per-user cache
+  (`$XDG_CACHE_HOME/resumegen/templates/<sha256>`, else `~/.cache/…`; Windows
+  `%LOCALAPPDATA%\resumegen\templates`), mode 0700, written atomically, pruned
+  to the 20 most recently used. Only template source goes there, never resume
+  data: that reaches Typst only through `sys_inputs`.
+- **No packages**: typst-py downloads `@preview/…` packages on import, so
+  `check_offline` rejects any `"@namespace/` string before compiling, and the
+  compiler gets an empty per-user `package_path` / `package_cache_path`. This
+  is a static guard against accidents, not a sandbox: templates are the
+  user's own content.
+- **Documents** snapshot the template's style (`resume/doc.py:snapshot_style`),
+  including `layout`, `files` and the informational `template_id` /
+  `template_name`. The resume editor's Template picker calls
+  `use_template(doc, db, id)`; Refresh then tracks that template. Deleting a
+  template clears the Settings default / profile references to it; documents
+  keep their snapshot.
+- **Template editor** (`ui/template_editor/`): edits a copy in memory with a
+  live preview (sample data or the library) and the template-scope ATS checks;
+  only Save writes. Unsaved changes prompt Save / Discard / Cancel when
+  switching templates, views or closing the window, and a sync pull waits.
+
+### ATS checker
+
+After each preview render the PDF is checked locally (`ats/`): the editors
+show a verdict bar (pass / warn / fail) and, under Details, the findings with
+"How to fix" and Show.
+
+- **Flow** (`ui/render_loop.py`): render → preview → `CHECK_DELAY_MS` later, if
+  nothing changed meanwhile, a check task: `resume/render.py:check_rendered()`
+  = `pdf/extract.py:pdf_facts()` (QtPdf page text) + `ats.check()`. Reports for
+  stale states are never computed or are dropped. Download never consults it.
+- **Input**: `CheckInput(main, view, pdf, typst, scope, today)`. Rules see only
+  this, never the DB or the file system.
+- **Scopes / severities**: rule scope `template` (parse rules on the extracted
+  text, template rules on style / layout) or `content` (the resume's data).
+  The resume editor runs `scope="all"`, the template editor `"template"`.
+  Severity `fail` (an ATS would likely lose data) or `warn`. `Report.passed` =
+  no fail. A rule that raises becomes one `checker-error` fail, never a crash.
+- **Adding an ATS rule**:
+  1. Write a function `check(inp) -> list[Issue]` in `ats/rules/parse.py`,
+     `template.py` or `content.py`, decorated with `@rule(id, scope, severity,
+     title)` (`ats/rules/_base.py`). Give each `Issue` a message, a "how to fix"
+     hint and, if it can be pointed at, a `Location(kind, uid, field)`.
+  2. It is registered by the module's `RULES` list (`ats/rules/__init__.py`
+     collects them; ids are unique). Order = report order within a severity.
+  3. Add a passing and a failing case to `tests/test_ats.py`
+     (`test_every_rule_has_a_failing_case` enforces the latter).
+  4. If its `Location` is new, make Show handle it
+     (`StepPreview.show_location`, `TemplateEditor.show_location`).
+- **Offline rule**: `ats/`, `pdf/extract.py`, `templates/files.py`,
+  `resume/sample.py` and the new UI modules (`ui/ats`, `ui/render_loop.py`,
+  `ui/editor_frame.py`, `ui/template_editor`) import no network module; an AST
+  scan in `tests/test_ats.py` enforces it, and the checker tests run with
+  sockets patched to raise.
+- **Future online checks** (constraints, nothing built): online providers
+  will be opt-in, off by default, configured per machine (like
+  `~/.resume_orchestrator_sync.json`), never in `app_settings` (synced). They
+  get only a locally garbled input (PII replaced by consistent placeholders,
+  structure, dates and lengths kept; the reverse map stays local).
+  `Report.to_json()` and `Finding` must stay stable, serializable dataclasses.
 
 ---
 
@@ -324,7 +433,7 @@ Key tables:
 - `project` - side projects with descriptions
 - `profile` - resume profiles (summaries + keywords)
 - `job_application` - job tracking (status, dates, company, URL) + `resume_doc`
-- `resume_template` - PDF styling settings
+- `resume_template` - PDF styling settings + `layout` / `files` (JSON, 1.1)
 
 ---
 
@@ -348,9 +457,13 @@ Optional, off by default, never required for local use. See `sync/` and
 ### Preview performance
 
 - `perf/trace.py`: opt-in span tracing (`RESUMEGEN_PERF=1`); no-op otherwise.
-- `StepPreview` renders on the next event-loop turn after a change (no
-  debounce); while a render is in flight, changes only mark the state dirty and
-  one follow-up render runs with the newest state. Saves are deferred
+- `RenderLoop` (`ui/render_loop.py`, used by `StepPreview` and the template
+  editor) renders on the next event-loop turn after a change (no debounce);
+  while a render is in flight, changes only mark the state dirty and one
+  follow-up render runs with the newest state. The ATS check runs as its own
+  task `CHECK_DELAY_MS` after the preview is handed over: QtPdf's text
+  extraction holds the GIL through each call, so it must not overlap the UI's
+  load and paint of the new PDF. Saves are deferred
   (`SAVE_IDLE_MS`) and flushed on Download/Back/hide. Don't move DB commits back
   onto every keystroke: a commit on a real disk can spike past 40 ms.
 - The UI thread serializes `main` once per render (`get_state` span); the
@@ -358,7 +471,9 @@ Optional, off by default, never required for local use. See `sync/` and
   opens no DB connection.
 - Typst compile releases the GIL; keep heavy pure-Python work out of the render
   worker, it stalls the UI thread.
-- Bench: `tools/bench_preview.py`; correctness: `tests/test_pdf_correctness.py`.
+- Bench: `tools/bench_preview.py` (stages include `ats_extract` / `ats_rules`;
+  keypress → painted excludes the check); correctness:
+  `tests/test_pdf_correctness.py`.
   Results and the deferred work list: `docs/perf/preview-baseline.md`.
 
 ## Notes for Agents
@@ -368,8 +483,9 @@ Optional, off by default, never required for local use. See `sync/` and
 - PDF generation runs in a QThreadPool worker thread
 - All dates stored as ISO strings (YYYY-MM-DD)
 - Boolean columns use INTEGER (0/1) for SQLite compatibility
-- The DB schema/app version lives in `version.py` (`APP_VERSION`) and is stamped
-  into each DB file's `PRAGMA user_version`; sync relies on it
+- The DB schema/app version lives in `version.py` (`APP_VERSION`, 1.1: template
+  `layout` / `files`) and is stamped into each DB file's `PRAGMA user_version`;
+  sync relies on it
 - 1.0 replaced the per-application override columns with `resume_doc`. A pre-1.0
   file is converted on `connect()` (`db/migrations/m1_resume_doc.py`), after a
   backup to `<db>.pre-1.0-<timestamp>` (never pruned by sync)

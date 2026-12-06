@@ -75,6 +75,45 @@ Headless "data" p95: 0.1 ms typical, 0.3 ms large (was DB connect 0.5 +
 noise of the earlier numbers (two re-runs of typical at 8 chars/s: 12.2 and
 12.0 ms). The engine dominates.
 
+**ATS checker (1.1, 2026-12-06).** After each preview the PDF's text is
+extracted (`pdf/extract.py`, QtPdf) and checked (`ats.check`). It runs as its own
+pool task `CHECK_DELAY_MS` (25 ms) after the preview is handed over, and only if
+nothing was edited meanwhile, so keypress → painted does not include it.
+
+Headless, 50 warm runs (p50 / p95 ms):
+
+| | typical | large |
+|---|---:|---:|
+| `ats_extract` (QtPdf page text) | 4.3 / 4.5 | 7.9 / 8.3 |
+| `ats_rules` | 1.1 / 1.2 | 4.4 / 4.5 |
+| **`ats`** (budget 20 / 30) | **5.5 / 5.7** | **12.4 / 12.7** |
+
+Real `StepPreview`, 40 keystrokes (p50 / p95 ms):
+
+| | typical, 8 chars/s | typical, 20 chars/s | large, 8 chars/s | large, 20 chars/s |
+|---|---:|---:|---:|---:|
+| **Keypress → painted** | **11.9 / 12.8** | **11.0 / 12.4** | **23.5 / 25.8** | **24.2 / 27.9** |
+| ↳ Typst engine | 6.3 / 7.1 | 5.9 / 7.2 | 17.1 / 18.9 | 15.8 / 18.2 |
+| ↳ Hand-off + load | 4.7 / 5.2 | 4.3 / 5.1 | 5.4 / 5.7 | 5.1 / 5.6 |
+| ↳ Paint | 0.3 / 0.4 | 0.3 / 0.4 | 0.3 / 0.5 | 0.3 / 0.4 |
+| ATS checks run | 40 / 40 | 40 / 40 | 40 / 40 | 19 / 40 |
+| `ats` | 5.4 / 6.2 | 5.2 / 6.0 | 11.8 / 12.9 | 12.2 / 14.0 |
+| Max event-loop lag | 5.5 | 5.2 | 6.8 | 9.3 |
+
+The same machine without the checker (the 1.0 code, measured the same day):
+11.7 / 12.7, 10.6 / 11.3, 21.5 / 25.6 and 21.2 / 23.9 ms keypress → painted,
+max lag 4.4–5.5 ms. At 20 chars/s on the large resume, keys arrive while a
+check runs, so `ats` checks are skipped for stale states (19 of 40 ran).
+
+**Why the check waits.** QtPdf holds the GIL through each call (`getAllText`
+of a large page is ~4 ms) and PDFium's global lock. Run as the tail of the
+render task, the check overlapped the UI thread loading the same PDF:
+hand-off + load went from 5 to 10–18 ms, and event-loop lag reached 21 ms.
+Started right after the hand-off, it moved to the paint instead (0.3 → 12 ms).
+Waiting `CHECK_DELAY_MS` lets the preview load and paint first. The bar is
+dimmed when the next render starts, not on the keystroke, so `coalesce_wait`
+stays at 0.1–0.2 ms.
+
 The sections below are the original baseline and trial, kept for reference.
 
 ---
@@ -169,7 +208,7 @@ Reference: the `typical` fixture. `large` may use 1.5× the budget.
 ## 3. Typst trial (Phase 3, historical)
 
 - **Engine:** `pdf/typst_engine.py`.
-- **Template:** `templates/typst/default.typ`, a port of `default.html` + `default.css`.
+- **Template:** `templates/typst/default.typ` (now split into `templates/typst/default/`), a port of `default.html` + `default.css`.
 - **How to switch:** set `RESUMEGEN_PDF_ENGINE=typst` (the default is still `weasyprint`).
   The switch was in `resume/generator.py::_render` (removed in 1.0). Any Typst error fell back to
   WeasyPrint for that render.

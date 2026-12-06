@@ -342,6 +342,12 @@ class SettingsView(QWidget):
 
         self.window_.sync_now(on_status=on_status)
 
+    def showEvent(self, event):
+        """Templates may have been added, renamed or deleted since: rebuild the
+        combo, keeping the current choice (none when it was deleted)."""
+        super().showEvent(event)
+        self._load_templates(self._tmpl_combo.currentData())
+
     def _load_templates(self, default_id: int | None = None):
         self._tmpl_combo.clear()
         self._tmpl_combo.addItem("— none —", userData=None)

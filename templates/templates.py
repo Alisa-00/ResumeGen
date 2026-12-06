@@ -1,7 +1,8 @@
 """
 templates/templates.py
 Date formatting for the resume view model (resume/sections/*.to_view).
-The PDF itself is laid out by templates/typst/default.typ (see pdf/typst_engine.py).
+The PDF itself is laid out by the template in templates/typst/default/ (see
+pdf/typst_engine.py).
 """
 
 from __future__ import annotations

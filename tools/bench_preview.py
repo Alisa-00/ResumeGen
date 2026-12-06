@@ -7,15 +7,18 @@ Preview-pipeline benchmark: per-stage latency vs. the real-time budget.
       [--cprofile] [--typing] [--json out.json] [--no-fail]
 
 Modes
-  default    Calls resume.render.render_main() N times on a synthetic
+  default    Calls resume.render.render_full() N times on a synthetic
              fixture's resume document, changing one bullet each run (like a
              keystroke; identical input would let Typst's memoization cheat),
-             and reports the spans recorded by perf/trace.py: p50/p95/max,
-             cold vs warm. No database is read while rendering.
+             then the ATS check (check_rendered), and reports the spans
+             recorded by perf/trace.py: p50/p95/max, cold vs warm. No database
+             is read while rendering.
   --cprofile Top 30 functions (tottime) across 20 warm renders.
   --typing   Drives a real StepPreview: types into a bullet editor at
              8 chars/s and measures keypress → preview painted, per-stage
              breakdown, and UI event-loop lag (GIL stalls → typing stutter).
+             The ATS check runs after the preview is delivered, so it is
+             reported as its own stage and is not part of keypress → painted.
 
 Exits 1 if any budget (docs/perf/preview-baseline.md, Phase 1) is missed,
 unless --no-fail.
@@ -52,6 +55,7 @@ BUDGET_STAGES = {
     "engine": 60,
     "handoff_load": 6,  # worker done -> QPdfDocument loaded
     "paint": 10,
+    "ats": 20,  # ats_extract + ats_rules, after the preview (not in keypress -> painted)
 }
 BUDGET_E2E_P95 = 100
 BUDGET_LOOP_LAG_MAX = 16
@@ -109,15 +113,27 @@ def _keystroke_main(fx, i: int) -> str:
     return json.dumps(main, ensure_ascii=False)
 
 
-def bench_stages(size: str, runs: int, workdir: Path) -> dict:
-    from resume.render import render_main
+def _qt_app():
+    """QtPdf (the ATS text extraction) needs an application object; a widget
+    one, since --typing builds a StepPreview later in the same process."""
+    from PySide6.QtWidgets import QApplication
 
+    return QApplication.instance() or QApplication(sys.argv)
+
+
+def bench_stages(size: str, runs: int, workdir: Path) -> dict:
+    from resume.render import check_rendered, render_full
+
+    _qt_app()
     fx = build_fixture(workdir / f"stages-{size}.db", size)
     trace.reset()
     for i in range(runs + 1):  # token 0 = cold
         main_json = _keystroke_main(fx, i)
-        with trace.bind(i), trace.span("total"):
-            render_main(main_json)
+        with trace.bind(i):
+            with trace.span("total"):
+                rendered = render_full(main_json)
+            with trace.span("ats"):
+                check_rendered(rendered)
     toks = by_token(trace.records())
 
     def stage_rows(tokens: list[int]) -> dict[str, list[float]]:
@@ -128,13 +144,16 @@ def bench_stages(size: str, runs: int, workdir: Path) -> dict:
             rows["engine"].append(dur_ms(ev, "engine"))
             rows["data"].append(dur_ms(ev, "template_render"))
             rows["total"].append(dur_ms(ev, "total"))
+            rows["ats_extract"].append(dur_ms(ev, "ats_extract"))
+            rows["ats_rules"].append(dur_ms(ev, "ats_rules"))
+            rows["ats"].append(dur_ms(ev, "ats"))
         return rows
 
     warm = {k: summarize(v) for k, v in stage_rows(list(range(1, runs + 1))).items()}
     cold = {k: v[0] for k, v in stage_rows([0]).items()}
     checks = {
         stage: (warm[stage]["p95"], budget_for(stage, size))
-        for stage in ("data", "engine")
+        for stage in ("data", "engine", "ats")
     }
     return {"fixture": size, "runs": runs,
             "warm": warm, "cold": cold, "checks": checks}
@@ -230,8 +249,8 @@ def bench_typing(size: str, chars: int, interval_ms: int, workdir: Path) -> dict
     step.show()
 
     def idle() -> bool:
-        return not (step._render_in_flight or step._dirty
-                    or step._render_timer.isActive() or step._save_timer.isActive())
+        loop = step.render_loop
+        return loop.idle() and not loop.checking() and not step._save_timer.isActive()
 
     def settle() -> None:
         _run_loop_until(lambda: False, 100)  # let the render timer arm
@@ -303,6 +322,10 @@ def _typing_metrics(recs: list[dict], size: str) -> dict:
         if "first_paint" in ev and "doc_ready" in ev:
             stages["paint"].append(
                 (ev["first_paint"]["t"] - ev["doc_ready"]["t"]) / MS)
+        if "ats_rules" in ev:  # the check ran (it is skipped when a newer edit came in)
+            stages["ats_extract"].append(dur_ms(ev, "ats_extract"))
+            stages["ats_rules"].append(dur_ms(ev, "ats_rules"))
+            stages["ats"].append(dur_ms(ev, "ats_extract") + dur_ms(ev, "ats_rules"))
 
     # Saves are deferred (SAVE_IDLE_MS), so they are not tied to a render.
     stages["save (deferred)"] = [r["dur"] / MS for r in recs if r["ev"] == "save"]

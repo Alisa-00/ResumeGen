@@ -164,10 +164,10 @@ def test_version_gating_blocks_other_major():
         is_full=True, base_seq=0, sha256="", size=0, chunk_count=0,
     )
     with tempfile.TemporaryDirectory() as d:
-        eng = _engine(Path(d), "a", server)  # local data_version == APP_VERSION (1,0)
-        assert APP_VERSION == (1, 0)
-        assert eng.db.data_version() == (1, 0)
-        assert eng.pull_fetch() is None, "a 1.0 client must not pull a 0.x snapshot"
+        eng = _engine(Path(d), "a", server)  # local data_version == APP_VERSION (1,1)
+        assert APP_VERSION == (1, 1)
+        assert eng.db.data_version() == (1, 1), "the file is stamped 1.1"
+        assert eng.pull_fetch() is None, "a 1.x client must not pull a 0.x snapshot"
     # and the other way round: a 0.x client never adopts a 1.0 snapshot
     assert is_compatible((0, 1), (1, 0)) is False
     assert is_compatible((1, 0), (0, 1)) is False
