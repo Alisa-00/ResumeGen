@@ -46,11 +46,13 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(ROOT))
 
+import ats  # noqa: E402
 from db.database import Database  # noqa: E402
 from db.migrations.m1_resume_doc import MigrationBlocked  # noqa: E402
 from perf import trace  # noqa: E402
 from resume import doc as rd  # noqa: E402
 from resume.render import render_main, view_model  # noqa: E402
+from resume.sample import sample_main  # noqa: E402
 from resume.sections import REGISTRY, diff, reset  # noqa: E402
 from resume.sections import contact as s_contact  # noqa: E402
 from resume.sections import experience as s_experience  # noqa: E402
@@ -67,7 +69,8 @@ from version import (  # noqa: E402
     is_compatible,
     version_str,
 )
-from pdf.typst_engine import render_pdf, style_view  # noqa: E402
+from pdf.typst_engine import LAYOUT_DEFAULTS, layout_view, render_pdf, style_view  # noqa: E402
+from templates.files import MAX_FILE_BYTES, MAX_FILES, check_offline, validate_files  # noqa: E402
 
 CATEGORIES = ("happy", "zero", "null", "min", "max")
 LONG = "x" * 100_000
@@ -2517,6 +2520,369 @@ def _():
 
 
 add("perf.trace", "min", "token 0", lambda: trace.mark("m", 0))
+
+
+# ── ATS checker ────────────────────────────────────────────────────────────
+
+
+def _ats_input(main: dict | None, pages: tuple = (), **typst) -> ats.CheckInput:
+    view = view_model(main if main is not None else {})
+    return ats.CheckInput(main if main is not None else {}, view, ats.PdfFacts(pages),
+                          ats.TypstFacts(**typst))
+
+
+def _ats_report(inp: ats.CheckInput) -> ats.Report:
+    report = ats.check(inp)
+    check(not any(f.rule_id == ats.CHECKER_ERROR for f in report.findings),
+          f"a rule crashed: {[f.message for f in report.findings if f.rule_id == 'checker-error']}")
+    return report
+
+
+@case("ats.check", "happy", "sample resume with its own text: passes")
+def _():
+    main = sample_main()
+    text = "\n".join(["SKILLS EXPERIENCE EDUCATION PROJECTS LANGUAGES"]
+                     + [e.text for e in ats.required_strings(view_model(main), main)])
+    heads = ("EXPERIENCE", "EDUCATION", "SKILLS", "PROJECTS", "LANGUAGES")
+    report = _ats_report(_ats_input(main, (text,), headings=heads))
+    check(report.passed and not report.findings, f"{report.to_json()['findings'][:2]}")
+
+
+@case("ats.check", "zero", "empty main, no pages: a report, contact fails")
+def _():
+    report = _ats_report(_ats_input({}))
+    check(not report.passed, "an empty resume passed")
+
+
+@case("ats.check", "null", "every main field None (damaged document): a report")
+def _():
+    main = sample_main()
+    for section in main["sections"]:
+        for node in [section.get("data") or {}, *(section.get("items") or [])]:
+            for key in list(node):
+                if key not in ("uid", "websites", "bullets"):
+                    node[key] = None
+    main["style"] = {k: None for k in main["style"]}
+    _ats_report(_ats_input(main, ("x",)))
+    damaged = {"sections": None, "style": None}  # doc.load rejects it; the checker copes
+    _ats_report(ats.CheckInput(damaged, view_model({}), ats.PdfFacts(()), ats.TypstFacts()))
+
+
+@case("ats.check", "min", "1-char strings and dates, 1-char page")
+def _():
+    main = sample_main()
+    for section in main["sections"]:
+        for node in [section.get("data") or {}, *(section.get("items") or [])]:
+            for key, value in list(node.items()):
+                if isinstance(value, str) and key != "uid":
+                    node[key] = "1"
+    _ats_report(_ats_input(main, ("a",)))
+
+
+@case("ats.check", "max", "100k-char strings, 1000 bullets, 50 pages: under 5 s")
+def _():
+    main = sample_main()
+    job = rd.find_section(main, "experience")["items"][0]
+    job["bullets"] = [{"uid": f"b{i}", "origin_id": None, "text": f"Bullet {i} " + "w" * 50}
+                      for i in range(1000)]
+    rd.find_section(main, "contact")["data"]["name"] = LONG
+    pages = tuple(LONG_WORDS for _ in range(50))
+    report = timed(lambda: _ats_report(_ats_input(main, pages)), 5)
+    check(not report.passed, "content missing from the text was not reported")
+
+
+# ── templates (1.1): layout options, files, template style ───────────────
+
+_LAYOUT = {"paper": "us-letter", "heading_labels": {"experience": "Work"}, "bullet": "–"}
+_FILES = {"main.typ": "= Hi\n", "parts/a.typ": "#let a = 1\n"}
+
+
+@case("pdf.layout_view", "happy", "valid options pass through, the rest default")
+def _():
+    v = layout_view({"paper": "us-letter", "accent": "#AA3300", "name_scale": 2,
+                     "heading_labels": {"experience": "Work"}, "skills_style": "list"})
+    check(v["paper"] == "us-letter" and v["accent"] == "#aa3300" and v["name_scale"] == 2,
+          f"{v}")
+    check(v["heading_labels"]["experience"] == "Work"
+          and v["heading_labels"]["education"] == "Education", f"{v['heading_labels']}")
+    check(set(v) == set(LAYOUT_DEFAULTS), "a key missing or added")
+
+
+@case("pdf.layout_view", "zero", "{} / '' values / scale 0 -> defaults ('' labels kept)")
+def _():
+    check(layout_view({}) == LAYOUT_DEFAULTS, "empty layout is not the defaults")
+    v = layout_view({"paper": "", "accent": "", "name_scale": 0, "contact_separator": "",
+                     "heading_labels": {"experience": ""}})
+    check(v["paper"] == "a4" and v["accent"] == "#1a5fb4", f"{v}")
+    check(v["name_scale"] >= 1.0, f"name scale {v['name_scale']}")
+    check(v["heading_labels"]["experience"] == "", "an empty label means no heading")
+
+
+@case("pdf.layout_view", "null", "None layout / None values / wrong types -> defaults")
+def _():
+    check(layout_view(None) == LAYOUT_DEFAULTS, "None layout")
+    check(layout_view(["paper"]) == LAYOUT_DEFAULTS, "a list layout")
+    v = layout_view({k: None for k in LAYOUT_DEFAULTS})
+    check(v == LAYOUT_DEFAULTS, f"None values leaked: {v}")
+    v = layout_view({"heading_upper": "yes", "heading_labels": "Work", "accent": 5})
+    check(v == LAYOUT_DEFAULTS, f"wrong types leaked: {v}")
+
+
+@case("pdf.layout_view", "min", "scale below range clamped; unknown choice -> default")
+def _():
+    v = layout_view({"name_scale": -3, "bullet": "*", "paper": "a5", "accent": "#12345"})
+    check(v["name_scale"] == 1.0, f"scale {v['name_scale']}")
+    check(v["bullet"] == "•" and v["paper"] == "a4" and v["accent"] == "#1a5fb4", f"{v}")
+
+
+@case("pdf.layout_view", "max", "100k labels / separator capped; scale clamped to 2.5")
+def _():
+    v = layout_view({"name_scale": 1e9, "contact_separator": LONG,
+                     "heading_labels": {k: LONG for k in LAYOUT_DEFAULTS["heading_labels"]}})
+    check(v["name_scale"] == 2.5, f"scale {v['name_scale']}")
+    check(len(v["contact_separator"]) <= 3, "separator not capped")
+    check(all(len(x) <= 40 for x in v["heading_labels"].values()), "labels not capped")
+
+
+@case("templates.validate_files", "happy", "main.typ + a nested file accepted")
+def _():
+    validate_files(_FILES)
+
+
+@case("templates.validate_files", "zero", "{} / '' name rejected; empty file text accepted")
+def _():
+    rejects(lambda: validate_files({}))
+    rejects(lambda: validate_files({"main.typ": "", "": "x"}))
+    validate_files({"main.typ": ""})
+
+
+@case("templates.validate_files", "null", "None / None text / non-str name rejected")
+def _():
+    rejects(lambda: validate_files(None))
+    rejects(lambda: validate_files({"main.typ": None}))
+    rejects(lambda: validate_files({"main.typ": "", 1: "x"}))
+
+
+@case("templates.validate_files", "min", "unsafe names rejected (.., /abs, \\, bad suffix)")
+def _():
+    for name in ("../x.typ", "/x.typ", "a\\b.typ", "x.exe", "a//b.typ", "x", ".typ"):
+        rejects(lambda n=name: validate_files({"main.typ": "", n: ""}))
+
+
+@case("templates.validate_files", "max", "21 files / a file past 256 KiB rejected")
+def _():
+    many = {"main.typ": "", **{f"f{i}.typ": "" for i in range(MAX_FILES)}}
+    rejects(lambda: validate_files(many))
+    rejects(lambda: validate_files({"main.typ": "x" * (MAX_FILE_BYTES + 1)}))
+    validate_files({"main.typ": "x" * MAX_FILE_BYTES})
+
+
+@case("templates.check_offline", "happy", "local imports and text mentioning @preview pass")
+def _():
+    check_offline({"main.typ": '#import "theme.typ": *\n// #import "@preview/x:0.1.0"\n'
+                               "Email me @preview time\n"})
+
+
+@case("templates.check_offline", "zero", "{} / empty source pass")
+def _():
+    check_offline({})
+    check_offline({"main.typ": ""})
+
+
+@case("templates.check_offline", "null", "None files / None text: no crash")
+def _():
+    for files in (None, {"main.typ": None}):
+        try:
+            check_offline(files)
+        except CLEAN:
+            pass
+
+
+@case("templates.check_offline", "min", "the shortest package import is refused, with its line")
+def _():
+    try:
+        check_offline({"main.typ": '\n#import "@a/b:0.1.0"'})
+    except ValueError as e:
+        check(getattr(e, "line", None) == 2 and getattr(e, "file", None) == "main.typ", f"{e}")
+    else:
+        raise AssertionError("package import accepted")
+
+
+@case("templates.check_offline", "max", "a 256 KiB file with the import on its last line")
+def _():
+    text = "// filler\n" * (MAX_FILE_BYTES // 11) + '#include "@preview/big:1.0.0"'
+    rejects(lambda: timed(lambda: check_offline({"main.typ": text}), 1))
+
+
+@case("Database.get_template", "happy", "layout / files parsed")
+def _():
+    db = empty_db()
+    rid = db.upsert_template("T", "Arial", 11, 8, 8, 8, 8, 2, 5, layout=_LAYOUT, files=_FILES)
+    row = db.get_template(rid)
+    check(row["layout"] == _LAYOUT and row["files"] == _FILES, f"{row}")
+
+
+@case("Database.get_template", "zero", "id 0 / NULL columns -> None row / None values")
+def _():
+    db = empty_db()
+    check(db.get_template(0) is None, "id 0 found a row")
+    rid = db.upsert_template("T", "Arial", 11, 8, 8, 8, 8, 2, 5)
+    row = db.get_template(rid)
+    check(row["layout"] is None and row["files"] is None, f"{row}")
+
+
+@case("Database.get_template", "null", "id None -> None; damaged JSON -> ValueError naming it")
+def _():
+    db = empty_db()
+    check(db.get_template(None) is None, "None id found a row")
+    rid = db.upsert_template("Broken", "Arial", 11, 8, 8, 8, 8, 2, 5)
+    db.execute("UPDATE resume_template SET files='[1,' WHERE id=?", (rid,))
+    try:
+        db.get_template(rid)
+    except ValueError as e:
+        check("Broken" in str(e), f"error does not name the template: {e}")
+    else:
+        raise AssertionError("damaged JSON accepted")
+
+
+@case("Database.get_template", "min", "id -1 / below int64 -> None or a clean error")
+def _():
+    db = empty_db()
+    check(db.get_template(-1) is None, "id -1 found a row")
+    try:
+        check(db.get_template(PAST_MIN) is None, "past int64 found a row")
+    except PAST_INT64_OK:
+        pass
+
+
+@case("Database.get_template", "max", "a 20-file, 256 KiB-each source round-trips")
+def _():
+    db = empty_db()
+    files = {"main.typ": "x" * MAX_FILE_BYTES,
+             **{f"f{i}.typ": "y" * MAX_FILE_BYTES for i in range(MAX_FILES - 1)}}
+    rid = db.upsert_template("Big", "Arial", 11, 8, 8, 8, 8, 2, 5, files=files)
+    check(db.get_template(rid)["files"] == files, "files changed on the way")
+
+
+@case("Database.upsert_template", "happy", "layout and files stored, then cleared with None")
+def _():
+    db = empty_db()
+    rid = db.upsert_template("T", "Arial", 11, 8, 8, 8, 8, 2, 5, layout=_LAYOUT, files=_FILES)
+    db.upsert_template("T", "Arial", 11, 8, 8, 8, 8, 2, 5, id=rid)
+    raw = db.fetch_one("SELECT layout, files FROM resume_template WHERE id=?", (rid,))
+    check(raw == {"layout": None, "files": None}, f"None did not store NULL: {raw}")
+
+
+@case("Database.upsert_template", "zero", "layout {} stored as {}; files {} rejected")
+def _():
+    db = empty_db()
+    rid = db.upsert_template("T", "Arial", 11, 8, 8, 8, 8, 2, 5, layout={})
+    check(db.get_template(rid)["layout"] == {}, "empty layout lost")
+    rejects(lambda: db.upsert_template("T", "Arial", 11, 8, 8, 8, 8, 2, 5, files={}))
+
+
+@case("Database.upsert_template", "null", "invalid files / non-dict layout rejected, no row")
+def _():
+    db = empty_db()
+    rejects(lambda: db.upsert_template("T", "Arial", 11, 8, 8, 8, 8, 2, 5,
+                                       files={"x.typ": ""}))
+    rejects(lambda: db.upsert_template("T", "Arial", 11, 8, 8, 8, 8, 2, 5, layout=[1]))
+    check(count(db, "resume_template") == 0, "a rejected template was stored")
+
+
+@case("rd.snapshot_style", "happy", "an explicit template's layout / files / ref")
+def _():
+    db = empty_db()
+    rid = db.upsert_template("T", "Arial", 11, 8, 8, 8, 8, 2, 5, layout=_LAYOUT, files=_FILES)
+    st = rd.snapshot_style(db, None, rid)
+    check(st["layout"] == _LAYOUT and st["files"] == _FILES and st["template_id"] == rid, f"{st}")
+
+
+@case("rd.snapshot_style", "zero", "no templates -> STYLE_DEFAULTS + date format")
+def _():
+    st = rd.snapshot_style(empty_db(), None, 0)
+    check(st == {**rd.STYLE_DEFAULTS, "date_format": "YYYY"}, f"{st}")
+
+
+@case("rd.snapshot_style", "null", "template / profile None -> the precedence")
+def _():
+    db = empty_db()
+    rid = db.upsert_template("T", "Arial", 12, 8, 8, 8, 8, 2, 5)
+    s = db.get_settings()
+    db.save_settings(s["section_order"], s["sections_enabled"], rid)
+    st = rd.snapshot_style(db, None, None)
+    check(st["template_id"] == rid and st["font_size"] == 12, f"{st}")
+
+
+@case("rd.snapshot_style", "min", "id -1 / missing template -> the precedence")
+def _():
+    db = empty_db()
+    st = rd.snapshot_style(db, None, -1)
+    check("template_id" not in st, f"{st}")
+
+
+@case("rd.snapshot_style", "max", "id past int64 / 5 MiB source: clean, copied")
+def _():
+    db = empty_db()
+    files = {"main.typ": "x" * MAX_FILE_BYTES,
+             **{f"f{i}.typ": "y" * MAX_FILE_BYTES for i in range(MAX_FILES - 1)}}
+    rid = db.upsert_template("Big", "Arial", 11, 8, 8, 8, 8, 2, 5, files=files)
+    st = rd.snapshot_style(db, None, rid)
+    check(st["files"] == files, "files changed")
+    try:
+        rd.snapshot_style(db, None, PAST_MAX)
+    except PAST_INT64_OK:
+        pass
+
+
+def _picked_doc() -> tuple[Database, dict, int]:
+    db = empty_db()
+    rid = db.upsert_template("T", "Arial", 11, 8, 8, 8, 8, 2, 5, layout=_LAYOUT, files=_FILES)
+    return db, rd.build(db, None), rid
+
+
+@case("rd.use_template", "happy", "origin and main take the template, date format kept")
+def _():
+    db, doc, rid = _picked_doc()
+    doc["main"]["style"]["date_format"] = "MM/YYYY"
+    rd.use_template(doc, db, rid)
+    st = doc["main"]["style"]
+    check(st["template_id"] == rid and st["files"] == _FILES and st["date_format"] == "MM/YYYY",
+          f"{st}")
+    check(doc["origin"]["style"]["layout"] == _LAYOUT, "origin not updated")
+
+
+@case("rd.use_template", "zero", "id 0 rejected, doc unchanged")
+def _():
+    db, doc, _rid = _picked_doc()
+    before = json.dumps(doc)
+    rejects(lambda: rd.use_template(doc, db, 0))
+    check(json.dumps(doc) == before, "a failed pick changed the doc")
+
+
+@case("rd.use_template", "null", "id None rejected; a 1.0 style without the new keys works")
+def _():
+    db, doc, rid = _picked_doc()
+    rejects(lambda: rd.use_template(doc, db, None))
+    for key in ("layout", "files", "template_id", "template_name", "date_format"):
+        doc["main"]["style"].pop(key, None)
+    rd.use_template(doc, db, rid)
+    check(doc["main"]["style"]["files"] == _FILES, "pick failed on a bare style")
+
+
+@case("rd.use_template", "min", "id -1 rejected")
+def _():
+    db, doc, _rid = _picked_doc()
+    rejects(lambda: rd.use_template(doc, db, -1))
+
+
+@case("rd.use_template", "max", "id past int64 rejected cleanly; 100k-char name kept")
+def _():
+    db, doc, _rid = _picked_doc()
+    rejects(lambda: rd.use_template(doc, db, PAST_MAX), PAST_INT64_OK)
+    rid = db.upsert_template(LONG, "Arial", 11, 8, 8, 8, 8, 2, 5)
+    rd.use_template(doc, db, rid)
+    check(doc["main"]["style"]["template_name"] == LONG, "name truncated")
 
 
 # ── runner ───────────────────────────────────────────────────────────────

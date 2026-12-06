@@ -34,7 +34,7 @@ from resume.sections import (  # noqa: E402
 )
 from tests.legacy_fixture import insert_legacy_apps, make_legacy_db  # noqa: E402
 from tools.perf_fixtures import build_fixture  # noqa: E402
-from version import encode_version  # noqa: E402
+from version import APP_VERSION, encode_version  # noqa: E402
 
 _tmp = Path(tempfile.mkdtemp(prefix="resumegen-doc-"))
 _count = 0
@@ -415,8 +415,8 @@ def test_migration() -> None:
                            "resume_doc"}, columns
         tables = {r["name"] for r in db.fetch_all("SELECT name FROM sqlite_master")}
         assert "application_bullet_override" not in tables
-        assert db.data_version() == (1, 0)
-        assert db.conn.execute("PRAGMA user_version").fetchone()[0] == encode_version((1, 0))
+        assert db.data_version() == APP_VERSION == (1, 1)
+        assert db.conn.execute("PRAGMA user_version").fetchone()[0] == encode_version((1, 1))
         full = db.get_application(ids["full"])
         assert full["company_name"] == "Initech" and full["status"] == "interview"
         assert full["date_created"] == "2026-01-02"
@@ -530,10 +530,167 @@ def test_new_database_is_1_0_without_backup() -> None:
     db = Database(path)
     db.connect()
     try:
-        assert db.data_version() == (1, 0)
+        assert db.data_version() == (1, 1)  # 1.0 conversion done, stamped current
     finally:
         db.close()
     assert not list(_tmp.glob("fresh.db.pre-1.0-*"))
+
+
+# ── template style (1.1) ─────────────────────────────────────────────────
+
+LAYOUT = {"paper": "us-letter", "heading_labels": {"experience": "Work"}}
+FILES = {"main.typ": "#let data = json(bytes(sys.inputs.data))\n= #data.contact.name\n"}
+
+
+def _template(db: Database, name: str = "Custom", **kw) -> int:
+    return db.upsert_template(name, "Noto Sans", 10.5, 7, 7, 7, 7, 2, 5,
+                              layout=kw.get("layout", LAYOUT), files=kw.get("files", FILES))
+
+
+def test_snapshot_carries_template_layout_files_and_ref() -> None:
+    db, profile_id = _fixture_db()
+    tid = _template(db)
+    db.execute("UPDATE app_settings SET default_template_id=?", (tid,))
+    style = resume_doc.build(db, profile_id, [])["origin"]["style"]
+    assert style["layout"] == LAYOUT and style["files"] == FILES
+    assert style["template_id"] == tid and style["template_name"] == "Custom"
+    assert style["font_size"] == 10.5
+    explicit = resume_doc.snapshot_style(db, profile_id, tid)
+    assert explicit == style
+    missing = resume_doc.snapshot_style(db, profile_id, 10**9)
+    assert missing["template_id"] == tid, "a missing template falls back to the precedence"
+    plain = resume_doc.snapshot_style(db, profile_id)
+    assert plain == style
+
+
+def test_snapshot_without_template_has_defaults_and_no_ref() -> None:
+    db, profile_id = _fixture_db()
+    db.execute("UPDATE app_settings SET default_template_id=NULL")
+    style = resume_doc.build(db, profile_id, [])["origin"]["style"]
+    assert style["layout"] == {} and style["files"] is None
+    assert "template_id" not in style and "template_name" not in style
+
+
+def test_damaged_template_json_falls_back_to_defaults() -> None:
+    db, profile_id = _fixture_db()
+    tid = _template(db)
+    db.execute("UPDATE resume_template SET layout='{oops' WHERE id=?", (tid,))
+    try:
+        db.get_template(tid)
+    except ValueError as e:
+        assert "Custom" in str(e) and "layout" in str(e)
+    else:
+        raise AssertionError("damaged layout JSON accepted")
+    style = resume_doc.snapshot_style(db, profile_id, tid)
+    assert style["layout"] == {} and style["files"] is None and style["font_size"] == 10.5
+
+
+def test_reset_and_modified_cover_layout_and_files() -> None:
+    db, profile_id = _fixture_db()
+    tid = _template(db)
+    doc = resume_doc.build(db, profile_id, [])
+    resume_doc.use_template(doc, db, tid)
+    style = doc["main"]["style"]
+    assert not diff(resume_doc.STYLE_ITEM, style, doc["origin"])
+    style["layout"] = {"paper": "a4"}
+    style["files"] = None
+    assert diff(resume_doc.STYLE_ITEM, style, doc["origin"]), "layout / files edits are modifications"
+    reset(resume_doc.STYLE_ITEM, style, doc["origin"])
+    assert style["layout"] == LAYOUT and style["files"] == FILES
+    assert style["layout"] is not doc["origin"]["style"]["layout"], "reset must copy, not share"
+    assert not diff(resume_doc.STYLE_ITEM, style, doc["origin"])
+
+
+def test_refresh_covers_layout_and_files() -> None:
+    db, profile_id = _fixture_db()
+    tid = _template(db)
+    doc = resume_doc.build(db, profile_id, [])
+    resume_doc.use_template(doc, db, tid)
+    db.upsert_template("Renamed", "Noto Sans", 10.5, 7, 7, 7, 7, 2, 5, id=tid,
+                       layout={"paper": "a4"}, files=None)
+    plan = resume_doc.refresh(db, doc)
+    assert [t.name for t, _, _ in plan.silent] == ["style"] and not plan.conflicts
+    resume_doc.apply_refresh(doc, plan)
+    style = doc["main"]["style"]
+    assert style["layout"] == {"paper": "a4"} and style["files"] in (None, "")
+    assert style["template_id"] == tid and style["template_name"] == "Renamed"
+
+    style["layout"] = {"paper": "us-letter"}  # edited in this resume
+    db.upsert_template("Renamed", "Noto Sans", 10.5, 7, 7, 7, 7, 2, 5, id=tid,
+                       layout={"bullet": "–"}, files=FILES)
+    plan = resume_doc.refresh(db, doc)
+    assert len(plan.conflicts) == 1
+    assert set(plan.conflicts[0].changed_fields()) == {"layout", "files"}
+
+
+def test_refresh_tracks_the_picked_template() -> None:
+    db, profile_id = _fixture_db()
+    default_id = db.get_settings()["default_template_id"]
+    picked = _template(db, "Picked")
+    doc = resume_doc.build(db, profile_id, [])
+    assert doc["origin"]["style"]["template_id"] == default_id
+    resume_doc.use_template(doc, db, picked)
+    db.execute("UPDATE resume_template SET font_size=13 WHERE id=?", (picked,))
+    db.execute("UPDATE resume_template SET font_size=9 WHERE id=?", (default_id,))
+    resume_doc.apply_refresh(doc, resume_doc.refresh(db, doc))
+    assert doc["main"]["style"]["font_size"] == 13
+    assert doc["origin"]["style"]["template_id"] == picked
+
+
+def test_1_0_doc_loads_without_diff_or_conflict() -> None:
+    db, profile_id = _fixture_db()
+    doc = resume_doc.build(db, profile_id, [])
+    old = json.loads(resume_doc.dumps(doc))
+    for style in (old["origin"]["style"], old["main"]["style"]):
+        for key in ("layout", "files", "template_id", "template_name"):
+            style.pop(key, None)
+    loaded = resume_doc.load(json.dumps(old))
+    for style in (loaded["origin"]["style"], loaded["main"]["style"]):
+        assert style["layout"] == {} and style["files"] is None
+    assert not diff(resume_doc.STYLE_ITEM, loaded["main"]["style"], loaded["origin"])
+    plan = resume_doc.refresh(db, loaded)
+    assert not plan.conflicts, [c.changed_fields() for c in plan.conflicts]
+
+
+def test_use_template_keeps_date_format() -> None:
+    db, profile_id = _fixture_db()
+    tid = _template(db)
+    doc = resume_doc.build(db, profile_id, [])
+    doc["main"]["style"]["date_format"] = "MM/YYYY"
+    resume_doc.use_template(doc, db, tid)
+    origin, main = doc["origin"]["style"], doc["main"]["style"]
+    assert origin["template_id"] == main["template_id"] == tid
+    assert main["layout"] == origin["layout"] == LAYOUT and main["files"] == FILES
+    assert main["layout"] is not origin["layout"]
+    assert main["date_format"] == "MM/YYYY" and origin["date_format"] == "MMM YYYY"
+    try:
+        resume_doc.use_template(doc, db, 10**9)
+    except LookupError:
+        pass
+    else:
+        raise AssertionError("a missing template was accepted")
+    assert doc["main"]["style"]["template_id"] == tid, "a failed pick changes nothing"
+
+
+def test_clone_copies_template_style_verbatim() -> None:
+    db, profile_id = _fixture_db()
+    tid = _template(db)
+    app_id, doc = _new_app(db, profile_id)
+    resume_doc.use_template(doc, db, tid)
+    db.save_resume_doc(app_id, resume_doc.dumps(doc))
+    clone_id = db.clone_application(app_id, "Other", "Dev", profile_id, "", 1)
+    assert db.get_application(clone_id)["resume_doc"] == db.get_application(app_id)["resume_doc"]
+    assert _stored(db, clone_id)["main"]["style"]["files"] == FILES
+
+
+def test_delete_template_clears_references() -> None:
+    db, profile_id = _fixture_db()
+    tid = _template(db)
+    db.execute("UPDATE app_settings SET default_template_id=?", (tid,))
+    app_id, doc = _new_app(db, profile_id)
+    db.delete_template(tid)
+    assert db.get_settings()["default_template_id"] is None, "Settings default -> none"
+    assert _stored(db, app_id)["main"]["style"]["files"] == FILES, "documents keep their snapshot"
 
 
 # ── runner ───────────────────────────────────────────────────────────────

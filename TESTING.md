@@ -331,3 +331,60 @@ Setup and isolation (local DB, sync config, server snapshots): see
 #### Results
 - Manual pass completed by the user on a copy of real pre-1.0 data, no issues reported (recorded 2026-12-06; per-step notes were not kept).
 
+
+---
+
+## 9. ATS checker and template editor (1.1)
+
+### Automated
+
+```bash
+uv run python tests/test_ats.py               # rules, report, offline guard (no Qt)
+uv run python tests/test_ats_pdf.py           # checker on rendered PDFs (QtPdf, offscreen)
+uv run python tests/test_template_editor.py   # template editor (offscreen)
+QT_QPA_PLATFORM=offscreen uv run python tools/bench_preview.py --typing --interval 125 50 --chars 40
+```
+
+| Plan §0 item | Covered by |
+|---|---|
+| Live preview latest-wins; statuses | `test_preview_scheduling.py` (incl. preview before report, stale reports dropped, one final report while typing fast) |
+| Check doesn't delay the paint; budgets | `tools/bench_preview.py --typing` (`paint`, loop lag, `ats` stage) |
+| Deferred save, Download, section controls, Refresh, clone | `test_preview_scheduling.py`, `test_entry_points.py`, `test_clone.py` |
+| Built-in template unchanged with default options | byte comparison during the split (metadata masked); `test_pdf_correctness.py`, `test_resume_doc_parity.py` |
+| US Letter / non-default layout keep order, links, margins; labels literal | `test_pdf_correctness.py::test_layout_*` |
+| Old template rows (NULL layout / files), snapshot precedence, Settings combo | `test_resume_doc.py` (template style tests), `test_template_editor.py::test_settings_lists_templates_saved_here` |
+| 1.0 documents: no diff, no Refresh conflict; clone verbatim | `test_resume_doc.py::test_1_0_doc_loads_without_diff_or_conflict`, `::test_clone_copies_template_style_verbatim` |
+| File stamped 1.1; sync gating unchanged | `test_sync.py`, `test_resume_doc.py::test_migration` |
+| Bar / panel / Show; template picker; reopen; Refresh tracks the pick | `test_entry_points.py::test_ats_*`, `::test_template_picker*` |
+| Template editor: layout, source, errors, package import, save, prompts | `test_template_editor.py` |
+| No network | `test_ats.py` (AST import scan, sockets patched), `test_ats_pdf.py`, `test_template_editor.py` |
+
+### Manual — `uv run python main.py`, on a COPY of a real database
+
+1. **Email:** open an application and delete the email. The bar turns red
+   within a keystroke, Details lists "Email missing", and Show opens Contact.
+   Restore it: the bar returns to green or amber.
+2. **Date format:** Settings → Date format YYYY, then a new application. The
+   bar is amber with `date-format`.
+3. **Heading label:** Templates → Duplicate, set the Experience heading to
+   "My Journey". The bar is red with `standard-headings`; Show focuses the
+   label field.
+4. **Two columns:** Source → Customize source, then in `main.typ` replace the
+   section loop with a sidebar grid that puts the later sections first, e.g.
+   `#grid(columns: (1fr, 2fr), { education(data.education); skills(data.keywords) }, { experience(data.experiences) })`.
+   The bar is red with `reading-order`. Revert to built-in: the bar recovers.
+   (A plain `#grid(columns: 2, …)` around the loop keeps the content order, so
+   the text an ATS extracts is still in order and the check passes; only a
+   layout that moves later sections first is caught.)
+5. **Package import:** add `#import "@preview/x:0.1.0": *`. An inline error
+   appears and no network access happens (run with the network disabled, or
+   watch `ss -tpn` for the Python process).
+6. **Template picker:** pick the edited template in a resume. Template
+   findings are tagged "Template '<name>'". Reopen the application: the
+   template is kept.
+7. **Perf:** type quickly in a bullet. The preview stays as responsive as
+   before (§5.5 numbers in `docs/perf/preview-baseline.md`), and the bar
+   settles on the final state.
+
+#### Results
+- Not run yet.

@@ -24,11 +24,29 @@ USE_LIBRARY = "Use library version"
 KEEP_MINE = "Keep mine"
 
 
+LONG_VALUE = 200  # characters shown of a long text value
+
+
+def _summary(field: str, value) -> str:
+    """One side of a conflicting field, short: a template's layout options and
+    Typst source are summarized, never shown."""
+    if field == "layout":
+        return "layout options changed" if value else "default layout options"
+    if field == "files":
+        if isinstance(value, dict) and value:
+            return f"template source changed ({len(value)} files)"
+        return "built-in template source"
+    if isinstance(value, (dict, list)):
+        return f"{len(value)} entries"
+    text = str(value or "")
+    return text if len(text) <= LONG_VALUE else text[:LONG_VALUE] + "…"
+
+
 def _describe(conflict: Conflict, values: dict) -> str:
     fields = conflict.changed_fields() or list(conflict.item_type.fields)
     if len(fields) == 1:
-        return str(values.get(fields[0]) or "")
-    return "\n".join(f"{f}: {values.get(f) or ''}" for f in fields)
+        return _summary(fields[0], values.get(fields[0]))
+    return "\n".join(f"{f}: {_summary(f, values.get(f))}" for f in fields)
 
 
 class RefreshDialog(QDialog):

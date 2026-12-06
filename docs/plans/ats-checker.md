@@ -42,6 +42,7 @@ So the checker fits in every render. Today's keypress → painted p95 is 12.7 / 
 
 **Decisions (from the user):**
 - The template editor has **both** a Layout options form and a Typst **source editor**. When a template has several editable files, a **selector** chooses which one is in the editor.
+- Use the same application editor view/wizard UI view layout for the template editor, you can add specific/different elements to the template editor as needed.
 - Findings open in an **inline collapsible panel** in the editor. It updates as you type, and each finding has a **Show** button.
 - **Job-posting keyword match is not part of the checker.** Commercial "ATS checkers" mix two things:
   1. **Parseability**: can an ATS extract and split up the resume correctly? This depends only on the resume and template, and it has a clear pass/fail. This plan.

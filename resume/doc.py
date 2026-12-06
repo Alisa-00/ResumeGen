@@ -10,7 +10,14 @@ The resume document stored in job_application.resume_doc (TEXT JSON).
 ``origin`` is a snapshot of the whole library taken when the application is
 created (or refreshed); ``main`` is the tailored resume, in resume order. The
 editor edits ``main`` in memory, renders from it, and saves the whole document.
-The library is read only by build(), refresh() and promote_item().
+The library is read only by build(), refresh(), use_template() and
+promote_item().
+
+``style`` holds the template's values (font, margins, ``layout`` options and
+``files``: its Typst source, None for the built-in) plus the date format, and
+the informational ``template_id`` / ``template_name`` of the template they came
+from. The template keys added in 1.1 are additive and filled by _normalize(),
+so DOC_VERSION stays 1: older documents load unchanged.
 
 Qt-free. See docs/plans/resume-doc-model.md.
 """
@@ -19,6 +26,7 @@ from __future__ import annotations
 
 import copy
 import json
+import sys
 from collections.abc import Callable, Iterator
 from dataclasses import dataclass, field
 from datetime import datetime
@@ -39,8 +47,12 @@ STYLE_DEFAULTS: dict = {
     "margin_bottom": 8.0,
     "margin_left": 8.0,
     "margin_right": 8.0,
+    "layout": {},  # layout options (pdf/typst_engine.py:LAYOUT_DEFAULTS); {} = defaults
+    "files": None,  # the template's Typst source {path: text}; None = the built-in
 }
 STYLE_FIELDS: tuple[str, ...] = (*STYLE_DEFAULTS, "date_format")
+# Informational (not compared, reset or refreshed): the template the values came from.
+TEMPLATE_REF_KEYS: tuple[str, ...] = ("template_id", "template_name")
 
 # doc_version -> function upgrading a doc of that version by one step.
 _UPGRADERS: dict[int, Callable[[dict], dict]] = {}
@@ -49,29 +61,60 @@ _UPGRADERS: dict[int, Callable[[dict], dict]] = {}
 # ── build ────────────────────────────────────────────────────────────────
 
 
-def snapshot_style(db: Database, profile_id: int | None) -> dict:
-    """Template of the profile's resume_config, else the default template."""
+def template_style(template: dict | None) -> dict:
+    """The style values a template gives a resume (no date format).
+
+    ``template`` is a parsed row (Database.get_template) or None for the
+    defaults. A saved template also records its id and name."""
+    template = template or {}
+    style = {}
+    for key, default in STYLE_DEFAULTS.items():
+        value = template.get(key)
+        style[key] = copy.deepcopy(default if value is None else value)
+    if template.get("id") is not None:
+        style["template_id"] = template["id"]
+        style["template_name"] = template.get("name") or ""
+    return style
+
+
+def _template(db: Database, template_id: int | None) -> dict | None:
+    """The parsed template row; a damaged layout / files column falls back to
+    the defaults (with a warning) instead of blocking every new resume."""
+    if not template_id:
+        return None
+    try:
+        return db.get_template(template_id)
+    except ValueError as e:
+        print(f"[DOC] {e}; using the default layout and built-in source", file=sys.stderr)
+        row = db.fetch_one("SELECT * FROM resume_template WHERE id=?", (template_id,))
+        return row and {**row, "layout": None, "files": None}
+
+
+def snapshot_style(db: Database, profile_id: int | None, template_id: int | None = None) -> dict:
+    """``template_id`` when that template exists; else the template of the
+    profile's resume_config, else the default template, else the defaults."""
     settings = db.get_settings() or {}
-    config = None
-    if profile_id is not None:
-        config = db.fetch_one(
-            "SELECT * FROM resume_config WHERE profile_id=? LIMIT 1", (profile_id,)
-        )
-    template_id = (config or {}).get("template_id") or settings.get("default_template_id")
-    template = None
-    if template_id:
-        template = db.fetch_one("SELECT * FROM resume_template WHERE id=?", (template_id,))
-    style = {k: (template or {}).get(k, v) for k, v in STYLE_DEFAULTS.items()}
+    template = _template(db, template_id)
+    if template is None:
+        config = None
+        if profile_id is not None:
+            config = db.fetch_one(
+                "SELECT * FROM resume_config WHERE profile_id=? LIMIT 1", (profile_id,)
+            )
+        fallback = (config or {}).get("template_id") or settings.get("default_template_id")
+        template = _template(db, fallback)
+    style = template_style(template)
     style["date_format"] = settings.get("date_format") or "YYYY"
     return style
 
 
-def build_origin(db: Database, profile_id: int | None) -> dict:
-    """Snapshot the library (every section kind + style) for ``profile_id``."""
+def build_origin(db: Database, profile_id: int | None, template_id: int | None = None) -> dict:
+    """Snapshot the library (every section kind + style) for ``profile_id``.
+    ``template_id``: the template a resume picked (see snapshot_style)."""
     origin: dict = {
         "captured_at": datetime.now().isoformat(timespec="seconds"),
         "profile_id": profile_id,
-        "style": snapshot_style(db, profile_id),
+        "style": snapshot_style(db, profile_id, template_id),
     }
     for kind in REGISTRY.values():
         origin.update(kind.snapshot(db, profile_id))
@@ -210,9 +253,13 @@ def _check_nodes(nodes: object, where: str) -> None:
 
 def _normalize(doc: dict) -> None:
     origin = doc.setdefault("origin", {})
-    origin.setdefault("style", dict(STYLE_DEFAULTS, date_format="YYYY"))
+    origin.setdefault("style", dict(copy.deepcopy(STYLE_DEFAULTS), date_format="YYYY"))
     main = doc.setdefault("main", {})
     main.setdefault("style", copy.deepcopy(origin["style"]))
+    for style in (origin["style"], main["style"]):  # 1.0 docs: no layout / files yet
+        if isinstance(style, dict):
+            style.setdefault("layout", {})
+            style.setdefault("files", None)
     sections = main.setdefault("sections", [])
     present = {s.get("kind") for s in sections}
     ctx = {"profile_id": origin.get("profile_id"), "extra_kw_ids": []}
@@ -400,7 +447,7 @@ def refresh(db: Database, doc: dict) -> RefreshPlan:
     """
     old = doc["origin"]
     with db.transaction():
-        fresh = build_origin(db, old.get("profile_id"))
+        fresh = build_origin(db, old.get("profile_id"), old["style"].get("template_id"))
     new_origin, added = _merge_origin(old, fresh)
     plan = RefreshPlan(origin=new_origin, added=added)
     refs = [(STYLE_ITEM, doc["main"]["style"], None)]
@@ -439,3 +486,35 @@ def apply_refresh(doc: dict, plan: RefreshPlan, keep_mine: set[int] | None = Non
         if index not in keep_mine:
             fields = conflict.library
             conflict.node.update({f: main_value(fields.get(f)) for f in conflict.item_type.fields})
+    _sync_template_ref(doc)
+
+
+def _sync_template_ref(doc: dict) -> None:
+    """When main uses exactly the origin template's values, it names that
+    template (its id / name may be new after a refresh)."""
+    style, base = doc["main"]["style"], doc["origin"]["style"]
+    if any(not same(style.get(f), base.get(f)) for f in STYLE_FIELDS):
+        return
+    for key in TEMPLATE_REF_KEYS:
+        if key in base:
+            style[key] = base[key]
+        else:
+            style.pop(key, None)
+
+
+def use_template(doc: dict, db: Database, template_id: int) -> None:
+    """Switch the resume to another template (the editor's Template picker).
+
+    Origin and main both take the template's style, so ↺ Reset and Refresh
+    track the picked template. The resume's date format is kept.
+    Raises LookupError when the template no longer exists.
+    """
+    if _template(db, template_id) is None:
+        raise LookupError(f"template {template_id!r} no longer exists")
+    old_origin, old_main = doc["origin"]["style"], doc["main"]["style"]
+    fresh = snapshot_style(db, doc["origin"].get("profile_id"), template_id)
+    fresh["date_format"] = old_origin.get("date_format", fresh["date_format"])
+    doc["origin"]["style"] = fresh
+    main_style = copy.deepcopy(fresh)
+    main_style["date_format"] = old_main.get("date_format", fresh["date_format"])
+    doc["main"]["style"] = main_style

@@ -1,226 +1,220 @@
+"""
+ui/views/templates.py
+Templates: the list of resume templates (New / Duplicate / Delete) and the
+template editor (ui/template_editor/) for the selected one.
+
+Edits stay in memory until Save. Leaving a template with unsaved changes
+(another list item, another view, closing the window) asks Save / Discard /
+Cancel. A new database shows one unsaved "Default — Clean Minimal" template,
+created on its first Save.
+"""
+
 from __future__ import annotations
 
+import sqlite3
+
+from PySide6.QtCore import Qt
 from PySide6.QtWidgets import (
-    QWidget,
-    QVBoxLayout,
     QHBoxLayout,
-    QFormLayout,
-    QPushButton,
-    QLabel,
+    QListWidget,
+    QListWidgetItem,
     QMessageBox,
-    QDoubleSpinBox,
-    QSpinBox,
-    QComboBox,
+    QPushButton,
+    QVBoxLayout,
+    QWidget,
 )
 
 from db.database import Database
-from ui.widgets import (
-    section_title,
-    hline,
-    primary_btn,
-    flat_link_btn,
-    field,
-    scrollable,
-    Card,
-    save_atomically,
-)
+from ui.template_editor import TemplateEditor
+from ui.template_editor import model
+from ui.template_editor.editor import CANCEL, DISCARD
+from ui.widgets import section_title
 
-FONT_OPTIONS = [
-    "Arial",
-    "Helvetica",
-    "Georgia",
-    "Times New Roman",
-    "Calibri",
-    "Garamond",
-    "Palatino",
-    "Verdana",
-    "DejaVu Serif",
-    "DejaVu Sans",
-    "Liberation Serif",
-    "Liberation Sans",
-]
-
-
-def _spinbox(
-    min_: float, max_: float, step: float, value: float, decimals: int = 1
-) -> QDoubleSpinBox:
-    sb = QDoubleSpinBox()
-    sb.setRange(min_, max_)
-    sb.setSingleStep(step)
-    sb.setDecimals(decimals)
-    sb.setValue(value)
-    sb.setFixedWidth(90)
-    return sb
-
-
-def _intbox(min_: int, max_: int, value: int) -> QSpinBox:
-    sb = QSpinBox()
-    sb.setRange(min_, max_)
-    sb.setValue(value)
-    sb.setFixedWidth(90)
-    return sb
+LIST_WIDTH = 240
+PLACEHOLDER, UNSAVED = "placeholder", "unsaved"  # list item keys besides template ids
 
 
 class TemplatesView(QWidget):
     def __init__(self, db: Database, parent=None):
         super().__init__(parent)
         self.db = db
-        self._cards: list[tuple[Card, dict | None]] = []
+        self._switching = False
+        self._item: QListWidgetItem | None = None  # the item whose template is in the editor
 
-        inner = QWidget()
-        layout = QVBoxLayout(inner)
-        layout.setContentsMargins(24, 16, 24, 16)
-        layout.setSpacing(12)
-        layout.addWidget(section_title("Resume Templates"))
-
-        hint = QLabel(
-            "Templates control typography and layout. "
-            "The underlying HTML/CSS file can be edited directly outside this app if needed."
-        )
-        hint.setWordWrap(True)
-        hint.setStyleSheet("color: #a6adc8; font-size: 12px;")
-        layout.addWidget(hint)
-        layout.addWidget(hline())
-
-        self._cards_container = QWidget()
-        self._cards_layout = QVBoxLayout(self._cards_container)
-        self._cards_layout.setContentsMargins(0, 0, 0, 0)
-        self._cards_layout.setSpacing(10)
-        layout.addWidget(self._cards_container)
-
-        btn_row = QHBoxLayout()
-        add_btn = flat_link_btn("+ Add Template")
-        add_btn.clicked.connect(lambda: self._add_card())
-        save_btn = primary_btn("Save All")
-        save_btn.clicked.connect(self._save_all)
-        btn_row.addWidget(add_btn)
-        btn_row.addStretch()
-        btn_row.addWidget(save_btn)
-        layout.addLayout(btn_row)
-        layout.addStretch()
-
-        outer = QVBoxLayout(self)
-        outer.setContentsMargins(0, 0, 0, 0)
-        outer.addWidget(scrollable(inner))
-
+        root = QHBoxLayout(self)
+        root.setContentsMargins(0, 0, 0, 0)
+        root.setSpacing(0)
+        root.addWidget(self._build_list())
+        self.editor = TemplateEditor(db)
+        self.editor.saved.connect(self._on_saved)
+        root.addWidget(self.editor, 1)
         self._load()
 
-    # ------------------------------------------------------------------
+    def _build_list(self) -> QWidget:
+        side = QWidget()
+        side.setFixedWidth(LIST_WIDTH)
+        side.setStyleSheet("QWidget#TemplateSide { border-right: 1px solid #313244; }")
+        side.setObjectName("TemplateSide")
+        col = QVBoxLayout(side)
+        col.setContentsMargins(12, 12, 12, 12)
+        col.addWidget(section_title("Templates"))
+        self.list = QListWidget()
+        self.list.currentItemChanged.connect(self._on_current_changed)
+        col.addWidget(self.list, 1)
+        self.new_btn = QPushButton("+ New")
+        self.new_btn.clicked.connect(self.new_template)
+        self.duplicate_btn = QPushButton("Duplicate")
+        self.duplicate_btn.clicked.connect(self.duplicate_template)
+        self.delete_btn = QPushButton("Delete")
+        self.delete_btn.clicked.connect(self.delete_template)
+        for button in (self.new_btn, self.duplicate_btn, self.delete_btn):
+            col.addWidget(button)
+        return side
 
-    def _load(self):
-        for row in self.db.get_templates():
-            self._add_card(row)
-        # seed default template if none exist
-        if not self._cards:
-            self._add_card(_default_template_data())
+    # ── list ──────────────────────────────────────────────────────────
 
-    def _add_card(self, data: dict | None = None):
-        card = Card()
-        form = QFormLayout()
-        form.setRowWrapPolicy(QFormLayout.RowWrapPolicy.WrapLongRows)
+    def _load(self, select: object = None) -> None:
+        """Fill the list from the database and select ``select`` (an id)."""
+        self._switching = True
+        try:
+            self.list.clear()
+            for row in self.db.get_templates():
+                self._add_item(row["name"], row["id"])
+            if self.list.count() == 0:
+                self._add_item(model.DEFAULT_NAME, PLACEHOLDER)
+        finally:
+            self._switching = False
+        keys = [self._key(self.list.item(i)) for i in range(self.list.count())]
+        self._select(keys.index(select) if select in keys else 0)
 
-        d = data or {}
+    def _add_item(self, name: str, key: object) -> QListWidgetItem:
+        item = QListWidgetItem(name or "(unnamed)")
+        item.setData(Qt.ItemDataRole.UserRole, key)
+        self.list.addItem(item)
+        return item
 
-        f_name = field("Template name", d.get("name", ""))
+    @staticmethod
+    def _key(item: QListWidgetItem | None) -> object:
+        return None if item is None else item.data(Qt.ItemDataRole.UserRole)
 
-        f_font = QComboBox()
-        f_font.addItems(FONT_OPTIONS)
-        saved_font = d.get("font_family", "Arial")
-        idx = f_font.findText(saved_font)
-        f_font.setCurrentIndex(idx if idx >= 0 else 0)
-        f_font.setFixedWidth(200)
+    def _select(self, row: int) -> None:
+        """Select ``row`` and open its template (no unsaved-changes prompt)."""
+        self._switching = True
+        try:
+            self.list.setCurrentRow(row)
+        finally:
+            self._switching = False
+        self._open(self.list.currentItem())
 
-        f_font_size = _spinbox(6, 24, 0.5, d.get("font_size", 11.0))
-        f_margin_top = _spinbox(0, 60, 1.0, d.get("margin_top", 8.0))
-        f_margin_bot = _spinbox(0, 60, 1.0, d.get("margin_bottom", 8.0))
-        f_margin_left = _spinbox(0, 60, 1.0, d.get("margin_left", 8.0))
-        f_margin_right = _spinbox(0, 60, 1.0, d.get("margin_right", 8.0))
-        f_min_bp = _intbox(0, 20, d.get("min_bullet_points_per_job", 2))
-        f_max_bp = _intbox(0, 20, d.get("max_bullet_points_per_job", 5))
+    def _open(self, item: QListWidgetItem | None) -> None:
+        self._item = item
+        key = self._key(item)
+        if key == PLACEHOLDER:
+            self.editor.set_template(model.default_template(), stored=True)
+        elif isinstance(key, int):
+            self.editor.set_template(self._read(key), stored=True)
 
-        for lbl, w in [
-            ("Name", f_name),
-            ("Font family", f_font),
-            ("Font size (pt)", f_font_size),
-            ("Margin top (mm)", f_margin_top),
-            ("Margin bottom (mm)", f_margin_bot),
-            ("Margin left (mm)", f_margin_left),
-            ("Margin right (mm)", f_margin_right),
-            ("Min bullets/job", f_min_bp),
-            ("Max bullets/job", f_max_bp),
-        ]:
-            form.addRow(lbl, w)
+    def _read(self, template_id: int) -> dict:
+        try:
+            row = self.db.get_template(template_id)
+        except ValueError as e:
+            QMessageBox.warning(self, "Template damaged",
+                                f"{e}\n\nIt opens with the default layout and the built-in "
+                                "source; Save replaces the damaged data.")
+            raw = self.db.fetch_one("SELECT * FROM resume_template WHERE id=?", (template_id,))
+            row = {**raw, "layout": None, "files": None}
+        return model.from_row(row or {})
 
-        card._fields = dict(
-            name=f_name,
-            font=f_font,
-            font_size=f_font_size,
-            mt=f_margin_top,
-            mb=f_margin_bot,
-            ml=f_margin_left,
-            mr=f_margin_right,
-            min_bp=f_min_bp,
-            max_bp=f_max_bp,
-        )
-        card._data = data
-        card.add_form(form)
-        card.add_delete_button()
-        card.delete_requested.connect(self._delete_card)
+    def _on_current_changed(self, current, previous) -> None:
+        if self._switching or current is previous:
+            return
+        if not self._leave_item(self._item):
+            self._switching = True
+            try:
+                self.list.setCurrentItem(previous)
+            finally:
+                self._switching = False
+            return
+        self._open(self.list.currentItem())
 
-        self._cards.append((card, data))
-        self._cards_layout.addWidget(card)
+    def _leave_item(self, item: QListWidgetItem | None, can_cancel: bool = True) -> bool:
+        """Ask about unsaved changes of ``item``'s template; drop an unsaved
+        new template that was discarded. False: stay."""
+        answer = self.editor.leave(can_cancel)
+        if answer == CANCEL:
+            return False
+        if answer == DISCARD and self._key(item) == UNSAVED:
+            self._switching = True
+            try:
+                self.list.takeItem(self.list.row(item))
+            finally:
+                self._switching = False
+            self._item = None
+        return True
 
-    def _delete_card(self, card: Card):
-        if card._data and card._data.get("id"):
-            self.db.delete_template(card._data["id"])
-        self._cards = [(c, d) for c, d in self._cards if c is not card]
-        self._cards_layout.removeWidget(card)
-        card.deleteLater()
+    # ── actions ───────────────────────────────────────────────────────
 
-    def _save_all(self):
-        for card, _ in self._cards:
-            min_bp = card._fields["min_bp"].value()
-            max_bp = card._fields["max_bp"].value()
-            if min_bp > max_bp:
-                QMessageBox.warning(
-                    self,
-                    "Invalid",
-                    f"Min bullets ({min_bp}) cannot exceed max ({max_bp}). Nothing was saved.",
-                )
+    def _start_unsaved(self, tpl: dict) -> None:
+        item = self._add_item(tpl["name"], UNSAVED)
+        self._switching = True
+        try:
+            self.list.setCurrentItem(item)
+        finally:
+            self._switching = False
+        self._item = item
+        self.editor.set_template(tpl, stored=False)
+
+    def new_template(self) -> None:
+        if self._leave_item(self._item):
+            self._start_unsaved(model.new_template())
+
+    def duplicate_template(self) -> None:
+        if self._leave_item(self._item):
+            self._start_unsaved(model.duplicate(self.editor.template()))
+
+    def delete_template(self) -> None:
+        item = self.list.currentItem()
+        key = self._key(item)
+        if item is None or key == PLACEHOLDER:
+            return
+        answer = QMessageBox.question(
+            self, "Delete template",
+            f"Delete the template '{item.text()}'? Resumes keep the style they already "
+            "use; the Settings default falls back to none.",
+            QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
+            QMessageBox.StandardButton.No)
+        if answer != QMessageBox.StandardButton.Yes:
+            return
+        if isinstance(key, int):
+            try:
+                self.db.delete_template(key)
+            except sqlite3.Error as e:
+                QMessageBox.critical(self, "Not deleted", f"The template could not be deleted.\n\n{e}")
                 return
-        tracked = [(card, "_data") for card, _ in self._cards]
-        if save_atomically(self, self.db, self._write_all, "Templates", tracked):
-            QMessageBox.information(self, "Saved", "Templates saved.")
+        keys = [self._key(self.list.item(i)) for i in range(self.list.count())]
+        row = self.list.row(item)
+        del keys[row]
+        self._load(select=keys[min(row, len(keys) - 1)] if keys else None)
 
-    def _write_all(self) -> None:
-        for card, _ in self._cards:
-            f = card._fields
-            min_bp = f["min_bp"].value()
-            max_bp = f["max_bp"].value()
-            new_id = self.db.upsert_template(
-                name=f["name"].text().strip() or "Untitled",
-                font_family=f["font"].currentText(),
-                font_size=f["font_size"].value(),
-                margin_top=f["mt"].value(),
-                margin_bottom=f["mb"].value(),
-                margin_left=f["ml"].value(),
-                margin_right=f["mr"].value(),
-                min_bp=min_bp,
-                max_bp=max_bp,
-                id=(card._data or {}).get("id"),
-            )
-            card._data = {**(card._data or {}), "id": new_id}
+    def _on_saved(self, template_id: int) -> None:
+        """Relabel the saved item in place (the editor keeps its state). It may
+        no longer be the current item: Save can be the answer to "leave?"."""
+        item = self._item
+        if item is not None:
+            item.setText(self.editor.template()["name"])
+            item.setData(Qt.ItemDataRole.UserRole, template_id)
 
+    # ── leaving the view ──────────────────────────────────────────────
 
-def _default_template_data() -> dict:
-    return dict(
-        name="Default — Clean Minimal",
-        font_family="Liberation Serif",
-        font_size=11.0,
-        margin_top=8.0,
-        margin_bottom=8.0,
-        margin_left=8.0,
-        margin_right=8.0,
-        min_bullet_points_per_job=2,
-        max_bullet_points_per_job=5,
-    )
+    def has_unsaved_changes(self) -> bool:
+        return self.editor.is_dirty()
+
+    def maybe_leave(self) -> bool:
+        """Before another view or closing the window. False: stay."""
+        return self._leave_item(self._item)
+
+    def hideEvent(self, event) -> None:
+        """Safety net for a hide nobody asked about (it can't be cancelled)."""
+        if not event.spontaneous() and self.editor.is_dirty():
+            self._leave_item(self._item, can_cancel=False)
+        super().hideEvent(event)

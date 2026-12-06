@@ -4,9 +4,14 @@ Wizard step 2: live resume editor + PDF preview.
 
 The editor works on the application's resume document (resume/doc.py) in
 memory. The section editors (ui/wizard/sections/) write edits into
-``doc["main"]``; every change re-renders from ``main`` on a worker thread and
-the document is saved (deferred) to job_application.resume_doc. The library is
-read only by "Refresh from library" and "Save to library".
+``doc["main"]``; every change re-renders from ``main`` on a worker thread
+(ui/render_loop.py) and the document is saved (deferred) to
+job_application.resume_doc. The library is read only by "Refresh from
+library" and "Save to library".
+
+Each render is followed by the ATS check: the bar under the header shows the
+verdict, Details opens the findings, and a finding's Show expands the item it
+points at. The check never blocks the preview or the download.
 """
 
 from __future__ import annotations
@@ -17,7 +22,7 @@ import sqlite3
 from datetime import date
 from pathlib import Path
 
-from PySide6.QtCore import QObject, QRunnable, Qt, QThreadPool, QTimer, Signal
+from PySide6.QtCore import Qt, QTimer, Signal
 from PySide6.QtWidgets import (
     QDialog,
     QFrame,
@@ -27,27 +32,25 @@ from PySide6.QtWidgets import (
     QPushButton,
     QScrollArea,
     QSizePolicy,
-    QSplitter,
     QVBoxLayout,
     QWidget,
 )
 
+from ats import Location, Report
 from db.database import Database
-from pdf.display import PdfPreviewWidget
 from perf import trace
 from resume import doc as resume_doc
-from resume.render import render_main
+from resume.render import Rendered
 from resume.sections import REGISTRY, ItemType
+from ui.editor_frame import EditorFrame
+from ui.render_loop import COALESCE_MS, RenderLoop  # noqa: F401 - COALESCE_MS re-exported
 from ui.widgets import primary_btn
 from ui.wizard.refresh_dialog import RefreshDialog
 from ui.wizard.sections import EDITORS
-from ui.wizard.sections._common import EditorContext, SectionList, SectionRow
+from ui.wizard.sections._common import EditorContext, SectionList, SectionRow, SubItem
+from ui.wizard.template_picker import TemplatePicker
 
-# A change renders on the next event-loop turn (so the several signals one
-# edit can emit collapse into one render). While a render is in flight, further
-# changes only mark the state dirty; when it finishes, one more render runs with
-# the newest state (latest wins, never a queue).
-COALESCE_MS = 0
+# Rendering is scheduled by ui/render_loop.py (latest wins, never a queue).
 # Saves are deferred until the preview has been settled this long. A commit on a
 # real disk is ~2 ms with spikes past 40 ms (fsync), too slow for every keypress
 # on the UI thread. Pending saves are flushed on download, back, hide and close.
@@ -93,30 +96,22 @@ def _free_path(path: Path) -> Path:
     return candidate
 
 
-# ── worker ────────────────────────────────────────────────────────────
+TEMPLATE_HINT = ("Change the template with the Template picker, or edit it in "
+                 "Templates and use ↻ Refresh from library.")
 
 
-class _Sig(QObject):
-    done = Signal(bytes)
-    error = Signal(str)
-
-
-class _Task(QRunnable):
-    def __init__(self, fn, *args):
-        super().__init__()
-        self.fn = fn
-        self.args = args
-        self.sigs = _Sig()
-        self.perf_token: int | None = None
-
-    def run(self):
-        trace.mark("worker_start", self.perf_token)
-        try:
-            with trace.bind(self.perf_token):
-                result = self.fn(*self.args)
-            self.sigs.done.emit(result)
-        except Exception as e:
-            self.sigs.error.emit(str(e))
+def field_widget(owner: QWidget, field: str | None) -> QWidget | None:
+    """The input widget an item editor uses for ``field``, if it has one."""
+    if field is None:
+        return None
+    fields = getattr(owner, "_fields", None)
+    if isinstance(fields, dict) and isinstance(fields.get(field), QWidget):
+        return fields[field]
+    for attr in ("edit", "_edit", f"_{field}", "_url" if field == "url" else ""):
+        widget = getattr(owner, attr, None) if attr else None
+        if isinstance(widget, QWidget):
+            return widget
+    return None
 
 
 # ── step 2 ────────────────────────────────────────────────────────────
@@ -142,21 +137,17 @@ class StepPreview(QWidget):
         self.job_data = job_data
         self.application_id = application_id
         self._pdf_bytes: bytes | None = None
-        self._regen_token = 0
-        self._active_tasks: set = set()
-
-        # Render scheduling (see COALESCE_MS / SAVE_IDLE_MS)
-        self._render_in_flight: bool = False
-        self._dirty: bool = False
         self._unsaved_main: str | None = None  # last rendered main, not yet saved
+        self._report: Report | None = None  # last ATS report shown
 
         self._doc: dict = doc if doc is not None else self._load_doc()
         self._ctx = EditorContext(self._doc, self._on_change, self._promote)
 
-        self._render_timer = QTimer(self)
-        self._render_timer.setSingleShot(True)
-        self._render_timer.setInterval(COALESCE_MS)
-        self._render_timer.timeout.connect(self._regenerate)
+        self.render_loop = RenderLoop(self._main_json, scope="all", parent=self)
+        self.render_loop.started.connect(lambda _t: self.ats_bar.set_checking(True))
+        self.render_loop.rendered.connect(self._on_rendered)
+        self.render_loop.failed.connect(self._on_render_failed)
+        self.render_loop.checked.connect(self._on_checked)
 
         self._save_timer = QTimer(self)
         self._save_timer.setSingleShot(True)
@@ -186,10 +177,6 @@ class StepPreview(QWidget):
         root = QVBoxLayout(self)
         root.setContentsMargins(0, 0, 0, 0)
         root.setSpacing(0)
-        root.addWidget(self._build_header())
-
-        splitter = QSplitter(Qt.Orientation.Horizontal)
-        splitter.setChildrenCollapsible(False)
 
         left_inner = QWidget()
         ll = QVBoxLayout(left_inner)
@@ -215,13 +202,14 @@ class StepPreview(QWidget):
         # Modest per-pane minimums so setChildrenCollapsible(False) pins the
         # splitter to a small floor rather than the panes' content minimums.
         left_scroll.setMinimumWidth(320)
+        self._left_scroll = left_scroll
 
-        self._preview = PdfPreviewWidget()
-        self._preview.setMinimumWidth(280)
-        splitter.addWidget(left_scroll)
-        splitter.addWidget(self._preview)
-        splitter.setSizes([600, 400])
-        root.addWidget(splitter, 1)
+        self._frame = EditorFrame(self._build_header(), left_scroll, TEMPLATE_HINT)
+        self._preview = self._frame.preview
+        self.ats_bar = self._frame.bar
+        self.ats_panel = self._frame.panel
+        self.ats_panel.show_requested.connect(self.show_location)
+        root.addWidget(self._frame, 1)
 
     def _build_header(self) -> QWidget:
         top = QWidget()
@@ -247,6 +235,12 @@ class StepPreview(QWidget):
         self._status_lbl.setStyleSheet("color: #a6adc8; font-size: 16px;")
         self._status_lbl.setMinimumWidth(1)
 
+        template_lbl = QLabel("Template:")
+        template_lbl.setStyleSheet("font-size: 18px; color: #cdd6f4; border: none;")
+        self._template_picker = TemplatePicker(self.db.get_templates)
+        self._template_picker.show_current(self._doc["main"]["style"])
+        self._template_picker.picked.connect(self.pick_template)
+
         refresh_btn = QPushButton("↻ Refresh from library")
         refresh_btn.setToolTip("Add new library data to the pickers and take library "
                                "changes into this resume")
@@ -262,6 +256,8 @@ class StepPreview(QWidget):
         tl.addStretch()
         tl.addWidget(self._status_lbl)
         tl.addSpacing(4)
+        tl.addWidget(template_lbl)
+        tl.addWidget(self._template_picker)
         tl.addWidget(refresh_btn)
         tl.addWidget(save_btn)
         tl.addWidget(dl_btn)
@@ -293,55 +289,86 @@ class StepPreview(QWidget):
         self._doc["main"]["sections"][:] = rows + rest
         self._on_change()
 
-    # ── render scheduling ─────────────────────────────────────────────
+    # ── render scheduling (ui/render_loop.py) ─────────────────────────
+
+    def _main_json(self) -> str:
+        return json.dumps(self._doc["main"], ensure_ascii=False)
 
     def _on_change(self):
         """Called on any edit. Renders as soon as no render is in flight."""
-        trace.mark("key", busy=self._render_in_flight)
-        self._dirty = True
+        self.render_loop.request()
         self._status_lbl.setText("Updating...")
-        if not self._render_in_flight and not self._render_timer.isActive():
-            self._render_timer.start()
 
-    def _regenerate(self):
-        self._dirty = False
-        self._render_in_flight = True
-        self._regen_token += 1
-        token = self._regen_token
-        trace.mark("render_start", token)
-        with trace.span("get_state", token):
-            main_json = json.dumps(self._doc["main"], ensure_ascii=False)
-        task = _Task(render_main, main_json)
-        task.perf_token = token
-        self._active_tasks.add(task)
-        task.sigs.done.connect(
-            lambda pdf, t=token, tk=task, m=main_json: self._on_regen_done(pdf, t, tk, m)
-        )
-        task.sigs.error.connect(lambda msg, tk=task: self._on_regen_error(msg, tk))
-        QThreadPool.globalInstance().start(task)
-
-    def _render_next_if_dirty(self) -> None:
-        self._render_in_flight = False
-        if self._dirty:
-            self._render_timer.start()
-
-    def _on_regen_done(self, pdf_bytes: bytes, token: int, task, main_json: str):
+    def _on_rendered(self, token: int, rendered: Rendered):
         """PDF success: update the preview; schedule a save of what rendered."""
-        trace.mark("ui_recv", token)
-        self._active_tasks.discard(task)
-        self._pdf_bytes = pdf_bytes
-        self._preview.load_bytes(pdf_bytes, perf_token=token)
+        self._pdf_bytes = rendered.pdf
+        self._preview.load_bytes(rendered.pdf, perf_token=token)
         # Only states that rendered successfully are saved (last good state).
-        self._unsaved_main = main_json
+        self._unsaved_main = rendered.main_json
         self._save_timer.start()
-        self._status_lbl.setText("Updating..." if self._dirty else "Preview updated")
-        self._render_next_if_dirty()
+        self._status_lbl.setText("Updating..." if self.render_loop.dirty else "Preview updated")
 
-    def _on_regen_error(self, msg: str, task):
+    def _on_render_failed(self, token: int, msg: str):
         """PDF failed: keep the last good preview and state, show the error."""
-        self._active_tasks.discard(task)
-        self._status_lbl.setText(f"Error: {msg}")
-        self._render_next_if_dirty()
+        first_line = (msg.splitlines() or [""])[0]
+        self._status_lbl.setText(f"Error: {first_line}")
+        self._status_lbl.setToolTip(msg)
+        self.ats_bar.set_report(None, checking=self.render_loop.checking())
+        self.ats_panel.set_unknown("Not checked: the preview failed to render.")
+
+    def _on_checked(self, token: int, report: object):
+        """An ATS report for a rendered state (stale ones never arrive)."""
+        checking = self.render_loop.checking()
+        if not isinstance(report, Report):
+            self._report = None
+            self.ats_bar.set_unknown(f"Not checked: {report}")
+            self.ats_panel.set_unknown(f"Not checked: {report}")
+            return
+        self._report = report
+        self.ats_bar.set_report(report, checking=checking)
+        self.ats_panel.set_report(report, self._doc["main"]["style"].get("template_name"))
+
+    # ── ATS: show a finding ───────────────────────────────────────────
+
+    def show_location(self, location: Location) -> None:
+        """Expand the section / item a finding points at and focus its field."""
+        if location.kind == "style":  # a template finding: the picker is where to act
+            self._template_picker.setFocus(Qt.FocusReason.OtherFocusReason)
+            self._status_lbl.setText(TEMPLATE_HINT)
+            return
+        row = next((r for r in self._section_list.rows() if r.key == location.kind), None)
+        if row is None:
+            return
+        row.expand()
+        target: QWidget = row
+        owner: QWidget = row.content
+        if location.uid:
+            item = self._item_widget(row, location.uid)
+            if item is not None:
+                target = owner = item
+        widget = field_widget(owner, location.field)
+        if widget is not None and widget.isVisibleTo(self):
+            widget.setFocus(Qt.FocusReason.OtherFocusReason)
+            target = widget
+        QTimer.singleShot(0, lambda: self._left_scroll.ensureWidgetVisible(target, 40, 40))
+
+    @staticmethod
+    def _item_widget(row: SectionRow, uid: str) -> QWidget | None:
+        """The widget editing node ``uid``, with its collapsed ancestors (and
+        itself, when it is a collapsible item) expanded."""
+        item = next((w for w in row.findChildren(QWidget)
+                     if isinstance(getattr(w, "node", None), dict) and w.node.get("uid") == uid),
+                    None)
+        if item is None:
+            return None
+        chain, widget = [], item
+        while widget is not None and widget is not row:
+            if isinstance(widget, SubItem):
+                chain.append(widget)
+            widget = widget.parentWidget()
+        for sub in reversed(chain):
+            sub.expand()
+        return item
 
     # ── save ──────────────────────────────────────────────────────────
 
@@ -371,7 +398,7 @@ class StepPreview(QWidget):
         else:
             doc_json = resume_doc.dumps({**self._doc, "main": json.loads(main_json)})
         try:
-            with trace.span("save", self._regen_token):
+            with trace.span("save", self.render_loop.token):
                 self._do_save(doc_json)
         except Exception as e:
             self._status_lbl.setText(f"Save failed: {e}")
@@ -397,7 +424,8 @@ class StepPreview(QWidget):
     # ── download ──────────────────────────────────────────────────────
 
     def _download(self):
-        if not self._pdf_bytes or self._render_in_flight or self._dirty:
+        # Never blocked by the ATS result: the bar is the signal.
+        if not self._pdf_bytes or self.render_loop.busy():
             QMessageBox.warning(self, "Not ready", "Wait for the preview to finish.")
             return
         self._flush_pending_save()  # the download path is stored on the application
@@ -499,6 +527,21 @@ class StepPreview(QWidget):
         self.library_changed.emit()
         return True
 
+    def pick_template(self, template_id: int) -> bool:
+        """Switch this resume to another template (origin and main style; the
+        date format is kept). Undone only by picking again."""
+        if template_id == self._doc["main"]["style"].get("template_id"):
+            return False
+        try:
+            resume_doc.use_template(self._doc, self.db, template_id)
+        except LookupError as e:
+            QMessageBox.warning(self, "Template not found", f"{e}. Pick another template.")
+            return False
+        finally:
+            self._template_picker.show_current(self._doc["main"]["style"])
+        self._on_change()
+        return True
+
     def _refresh_from_library(self) -> None:
         plan = resume_doc.refresh(self.db, self._doc)
         keep: set[int] = set()
@@ -509,6 +552,7 @@ class StepPreview(QWidget):
             keep = dialog.keep_mine()
         resume_doc.apply_refresh(self._doc, plan, keep)
         self._rebuild_sections()
+        self._template_picker.show_current(self._doc["main"]["style"])
         self._on_change()
         updated = len(plan.silent) + len(plan.conflicts) - len(keep)
         self._status_lbl.setText(

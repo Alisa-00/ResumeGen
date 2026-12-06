@@ -33,9 +33,15 @@ _tmp = Path(tempfile.mkdtemp(prefix="resumegen-parity-"))
 
 
 def normalize(view: dict) -> dict:
-    """Same normalisation as capture_legacy.py: installed font fallbacks vary."""
+    """Same normalisation as capture_legacy.py: installed font fallbacks vary.
+
+    ``style.layout`` is dropped: the goldens are pre-1.0 view models, and the
+    layout options (1.1) are an additive key whose defaults reproduce the
+    pre-1.1 PDF (tests/test_pdf_correctness.py checks the output).
+    """
     out = json.loads(json.dumps(view))
     out["style"]["fonts"] = out["style"]["fonts"][:1]
+    out["style"].pop("layout", None)
     return out
 
 

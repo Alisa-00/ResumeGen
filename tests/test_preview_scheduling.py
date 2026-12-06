@@ -59,7 +59,7 @@ def _spin(done, timeout_ms: int = 10_000) -> bool:
 
 
 def _idle(step: StepPreview) -> bool:
-    return not (step._render_in_flight or step._dirty or step._render_timer.isActive())
+    return step.render_loop.idle()
 
 
 def _new_step(save_idle_ms: int = 150) -> tuple[StepPreview, Database]:
@@ -145,12 +145,13 @@ def test_changes_during_render_give_one_followup_with_latest_state() -> None:
         trace.reset()
         editor = _editor(step)
         editor.insertPlainText(" A")
-        step._render_timer.stop()
-        step._regenerate()  # render in flight; its result can't land until we spin
-        assert step._render_in_flight
+        loop = step.render_loop
+        loop._render_timer.stop()
+        loop._regenerate()  # render in flight; its result can't land until we spin
+        assert loop._render_in_flight
         for word in (" B", " C", " Narwhal"):
             editor.insertPlainText(word)
-        assert not step._render_timer.isActive(), "must wait for the in-flight render"
+        assert not loop._render_timer.isActive(), "must wait for the in-flight render"
         assert _spin(lambda: _idle(step))
         assert _renders() == 2, f"expected 1 follow-up render, got {_renders() - 1}"
         assert "Narwhal" in _pdf_text(step._pdf_bytes)
@@ -185,6 +186,80 @@ def test_hide_flushes_pending_save() -> None:
         assert not step._save_timer.isActive()
         assert step.application_id == app_id
         assert "Pangolin" in _saved_doc(db, app_id), "edit not flushed to resume_doc"
+    finally:
+        _close(step, db)
+
+
+# ── ATS report after the preview ──────────────────────────────────────
+
+
+def _record_signals(step: StepPreview) -> list[tuple[str, int]]:
+    events: list[tuple[str, int]] = []
+    loop = step.render_loop
+    loop.rendered.connect(lambda token, _r: events.append(("rendered", token)))
+    loop.checked.connect(lambda token, _r: events.append(("checked", token)))
+    return events
+
+
+def _settled(step: StepPreview) -> bool:
+    return step.render_loop.idle() and not step.render_loop.checking()
+
+
+def test_preview_arrives_before_report() -> None:
+    step, db = _new_step()
+    try:
+        events = _record_signals(step)
+        _editor(step).insertPlainText(" Okapi")
+        assert _spin(lambda: _settled(step))
+        token = step.render_loop.token
+        assert events.index(("rendered", token)) < events.index(("checked", token)), events
+        assert step.ats_bar.state() in ("pass", "warn"), step.ats_bar.text()
+        assert not step.ats_bar.is_checking()
+    finally:
+        _close(step, db)
+
+
+def test_stale_reports_are_dropped() -> None:
+    step, db = _new_step()
+    try:
+        loop = step.render_loop
+        events = _record_signals(step)
+        editor = _editor(step)
+        editor.insertPlainText(" A")
+        loop._render_timer.stop()
+        loop._regenerate()  # in flight with " A"
+        stale = loop.token
+        editor.insertPlainText(" B")  # newer state: the " A" render must not be checked
+        assert _spin(lambda: _settled(step))
+        assert ("rendered", stale) in events
+        assert ("checked", stale) not in events, f"stale state was checked: {events}"
+        assert events[-1] == ("checked", loop.token), events
+        newest = loop.token
+        applied = len(events)
+        loop._on_checked(newest - 1, step._report)  # an older report arriving late
+        assert len(events) == applied, "an older report replaced a newer one"
+    finally:
+        _close(step, db)
+
+
+def test_fast_typing_gives_one_final_report_for_latest_state() -> None:
+    step, db = _new_step()
+    try:
+        events = _record_signals(step)
+        editor = _editor(step)
+        for word in (" one", " two", " three", " four"):
+            editor.insertPlainText(word)
+            _spin(lambda: False, 3)  # a few ms: renders overlap the typing
+        from ui.wizard.sections.contact import ContactEditor
+        contact = step.findChildren(ContactEditor)[0]
+        contact._fields["email"].setText("")  # the last edit: makes the report fail
+        assert _spin(lambda: _settled(step))
+        final = step.render_loop.token
+        checked = [t for kind, t in events if kind == "checked"]
+        assert checked and checked[-1] == final, events
+        assert checked.count(final) == 1
+        assert step.ats_bar.state() == "fail" and not step.ats_bar.is_checking()
+        assert "contact-email" in step._report.rule_ids()
     finally:
         _close(step, db)
 

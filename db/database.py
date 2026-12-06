@@ -16,6 +16,7 @@ from contextlib import contextmanager
 from datetime import date
 from pathlib import Path
 
+from templates.files import validate_files
 from version import APP_VERSION, decode_version, encode_version
 
 SCHEMA_SQL = """
@@ -124,7 +125,9 @@ CREATE TABLE IF NOT EXISTS resume_template (
     margin_left               REAL    NOT NULL DEFAULT 8.0,
     margin_right              REAL    NOT NULL DEFAULT 8.0,
     min_bullet_points_per_job INTEGER NOT NULL DEFAULT 2,
-    max_bullet_points_per_job INTEGER NOT NULL DEFAULT 5
+    max_bullet_points_per_job INTEGER NOT NULL DEFAULT 5,
+    layout                    TEXT,  -- JSON object of layout options; NULL = defaults
+    files                     TEXT   -- JSON {path: source}; NULL = the built-in template
 );
 
 CREATE TABLE IF NOT EXISTS app_settings (
@@ -189,6 +192,20 @@ CREATE TABLE IF NOT EXISTS application_referral (
     date_added     TEXT    NOT NULL
 );
 """
+
+
+def _check_template(font_size, margins: tuple, min_bp, max_bp, layout, files) -> None:
+    """Raise ValueError for template values that can't be stored."""
+    if not font_size or font_size <= 0:
+        raise ValueError(f"template font size must be positive, got {font_size!r}")
+    if any(m is None or m < 0 for m in margins):
+        raise ValueError(f"template margins must be 0 or more, got {margins!r}")
+    if min_bp is None or max_bp is None or min_bp < 0 or min_bp > max_bp:
+        raise ValueError(f"template bullet range is invalid: min {min_bp!r}, max {max_bp!r}")
+    if layout is not None and not isinstance(layout, dict):
+        raise ValueError(f"template layout must be a dict, got {type(layout).__name__}")
+    if files is not None:
+        validate_files(files)
 
 
 def _require_json(value: str | None, expected: type, what: str) -> None:
@@ -335,6 +352,8 @@ class Database:
             ("job_application", "date_created", "TEXT"),
             ("job_application", "date_last_updated", "TEXT"),
             ("language", "sort_order", "INTEGER NOT NULL DEFAULT 0"),
+            ("resume_template", "layout", "TEXT"),
+            ("resume_template", "files", "TEXT"),
         ]
         for table, column, col_def in migrations:
             try:
@@ -471,7 +490,35 @@ class Database:
     # ------------------------------------------------------------------
 
     def get_templates(self) -> list[dict]:
+        """Raw rows (``layout`` / ``files`` as stored JSON text), by name."""
         return self.fetch_all("SELECT * FROM resume_template ORDER BY name")
+
+    def get_template(self, id: int | None) -> dict | None:
+        """One template with ``layout`` / ``files`` parsed (None when NULL).
+
+        Raises ValueError naming the template when either column holds
+        damaged JSON.
+        """
+        if id is None:
+            return None
+        row = self.fetch_one("SELECT * FROM resume_template WHERE id=?", (id,))
+        if row is None:
+            return None
+        for column, kind in (("layout", dict), ("files", dict)):
+            raw = row.get(column)
+            if raw is None:
+                continue
+            try:
+                value = json.loads(raw)
+            except (TypeError, ValueError) as e:
+                raise ValueError(
+                    f"template {row['name']!r}: damaged {column} JSON: {e}") from e
+            if not isinstance(value, kind):
+                raise ValueError(
+                    f"template {row['name']!r}: {column} must be a JSON object, "
+                    f"got {type(value).__name__}")
+            row[column] = value
+        return row
 
     def upsert_template(
         self,
@@ -485,55 +532,46 @@ class Database:
         min_bp: int,
         max_bp: int,
         id: int | None = None,
+        *,
+        layout: dict | None = None,
+        files: dict | None = None,
     ) -> int:
-        if not font_size or font_size <= 0:
-            raise ValueError(f"template font size must be positive, got {font_size!r}")
+        """Insert or update a template. ``layout`` / ``files`` None store NULL
+        (default layout options / the built-in template source)."""
         margins = (margin_top, margin_bottom, margin_left, margin_right)
-        if any(m is None or m < 0 for m in margins):
-            raise ValueError(f"template margins must be 0 or more, got {margins!r}")
-        if min_bp is None or max_bp is None or min_bp < 0 or min_bp > max_bp:
-            raise ValueError(f"template bullet range is invalid: min {min_bp!r}, max {max_bp!r}")
+        _check_template(font_size, margins, min_bp, max_bp, layout, files)
+        values = (
+            name, font_family, font_size, *margins, min_bp, max_bp,
+            None if layout is None else json.dumps(layout, ensure_ascii=False),
+            None if files is None else json.dumps(files, ensure_ascii=False),
+        )
         if id:
             self._update_one(
                 """UPDATE resume_template SET name=?, font_family=?, font_size=?,
                    margin_top=?, margin_bottom=?, margin_left=?, margin_right=?,
-                   min_bullet_points_per_job=?, max_bullet_points_per_job=?
+                   min_bullet_points_per_job=?, max_bullet_points_per_job=?,
+                   layout=?, files=?
                    WHERE id=?""",
-                (
-                    name,
-                    font_family,
-                    font_size,
-                    margin_top,
-                    margin_bottom,
-                    margin_left,
-                    margin_right,
-                    min_bp,
-                    max_bp,
-                    id,
-                ),
+                (*values, id),
             )
             return id
         return self.execute(
             """INSERT INTO resume_template
                (name, font_family, font_size,
                 margin_top, margin_bottom, margin_left, margin_right,
-                min_bullet_points_per_job, max_bullet_points_per_job)
-               VALUES (?,?,?,?,?,?,?,?,?)""",
-            (
-                name,
-                font_family,
-                font_size,
-                margin_top,
-                margin_bottom,
-                margin_left,
-                margin_right,
-                min_bp,
-                max_bp,
-            ),
+                min_bullet_points_per_job, max_bullet_points_per_job, layout, files)
+               VALUES (?,?,?,?,?,?,?,?,?,?,?)""",
+            values,
         )
 
     def delete_template(self, id: int) -> None:
-        self.execute("DELETE FROM resume_template WHERE id=?", (id,))
+        """Delete a template. The settings default and profile configs that
+        named it fall back to none; resume documents keep their snapshot."""
+        with self.transaction():
+            self.execute("UPDATE app_settings SET default_template_id=NULL "
+                         "WHERE default_template_id=?", (id,))
+            self.execute("UPDATE resume_config SET template_id=NULL WHERE template_id=?", (id,))
+            self.execute("DELETE FROM resume_template WHERE id=?", (id,))
 
     # ------------------------------------------------------------------
     # settings
