@@ -1,0 +1,3 @@
+{"about": "Section headings in a fixed 85 pt box: 'EXPERIENCE' fits, a longer heading such as 'WORK HISTORY' wraps into two lines that no ATS recognises.",
+ "patch": {"theme.typ": [["heading(level: 2, text(tracking: 0.08em, if opt(\"heading_upper\", true) { upper(title) } else { title })),", "block(width: 85pt, heading(level: 2, text(tracking: 0.08em, if opt(\"heading_upper\", true) { upper(title) } else { title }))),"]]},
+ "expect": ["template-robustness"]}

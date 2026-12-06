@@ -1,0 +1,13 @@
+{
+  "typst": "0.15.2",
+  "fonts": [
+    "LiberationSans",
+    "LiberationSans-Bold",
+    "NotoSans-Regular"
+  ],
+  "sha256": {
+    "typical": "e5ba7a65f03d085312b079f908e3a8882e05fa0165dab33a5878f4603fdbfa3e",
+    "large": "df47cf787ca00f266ae77abf081a2d7e87c13aa94555c85e5193854d83cdc964",
+    "sample": "9478ed5c1264ee95de61fd8f75971e126befa757511f5d1a9661098443a9542a"
+  }
+}

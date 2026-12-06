@@ -164,8 +164,10 @@ pauses for 400 ms). The reader holds the GIL in short slices (regex, zlib), so
 a keystroke during a settled check still renders; the lag numbers above
 include the run where it overlapped.
 
-Calibration corpus (`tests/test_ats_corpus.py --table`; fast + settled tiers,
-scope all; "found" lists only the extended rules):
+Calibration corpus (`tests/test_ats_corpus.py --table`; every tier the editor
+runs, deep included, scope all; "found" lists only the extended rules; the
+extra findings of header-contact, hyphenated and placed-skills are correct and
+listed in their `also`):
 
 | case | expected | found (extended rules) | recall |
 |---|---|---|---|
@@ -173,10 +175,12 @@ scope all; "found" lists only the extended rules):
 | glued | word-boundaries | word-boundaries | 1/1 |
 | header-contact | header-footer | header-footer, parsed-contact | 1/1 |
 | hyphenated | hyphenation | hyphenation, parsed-jobs | 1/1 |
+| narrow-headings | template-robustness | template-robustness | 1/1 |
 | no-title | pdf-metadata | pdf-metadata | 1/1 |
+| outlined-text | text-as-graphics | text-as-graphics | 1/1 |
 | placed-skills | section-order | overlap, section-order | 1/1 |
 | rotated | rotated-text | rotated-text | 1/1 |
-| sidebar | columns, reading-order, section-order | columns, section-order | 3/3 |
+| sidebar | columns, reading-order, section-order, template-robustness | columns, section-order, template-robustness | 4/4 |
 | tiny-text | tiny-text | tiny-text | 1/1 |
 | white-text | hidden-text | hidden-text | 1/1 |
 | wrong-link | link-targets | link-targets | 1/1 |
@@ -184,7 +188,9 @@ scope all; "found" lists only the extended rules):
 Precision gate: the built-in template on the sample, typical and large
 fixtures × date formats MMM YYYY / YYYY / MM/YYYY × 9 layout variants (81
 renders, deep tier on the default layout) gives no finding from any extended
-rule.
+rule. `tests/test_ats_corpus.py` now enforces part of it on every run: the
+default case's 5 layouts, and sample / typical / large in the 3 date formats
+(deep tier up to 2 pages).
 
 The sections below are the original baseline and trial, kept for reference.
 

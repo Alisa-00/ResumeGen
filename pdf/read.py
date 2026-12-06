@@ -88,6 +88,9 @@ class Fill:
     color: tuple[float, float, float] | None
     order: int  # drawn before the runs with a higher order
     artifact: bool
+    # Shaped like a letter (see _glyph_like): ink a raster may not count as
+    # explained, since text converted to outlines is drawn this way.
+    glyph_like: bool = False
 
 
 @dataclass(frozen=True)
@@ -686,11 +689,20 @@ _CTOK = re.compile(rb"""
   | (?P<other>.)
 """, re.X | re.S)
 _PATH_OPS = frozenset({b"m", b"l", b"c", b"v", b"y", b"re", b"h"})
+GLYPH_MIN_CURVES = 8  # a circle / ellipse / rounded box has 4
 _FILL_OPS = frozenset({b"f", b"F", b"f*", b"B", b"B*", b"b", b"b*"})
 _STROKE_OPS = frozenset({b"S", b"s", b"B", b"B*", b"b", b"b*"})
 _PAINT_OPS = _FILL_OPS | _STROKE_OPS | {b"n"}
 _EI = re.compile(rb"\sEI(?=\s|$)")
 _LITERALS = {b"true": True, b"false": False, b"null": None}
+
+
+def _glyph_like(subpaths: int, curves: int) -> bool:
+    """A filled path shaped like letters: curved with a hole or a second
+    part ("o", "e", a whole outlined word), or curved more than a
+    circle or a rounded box ("s", "c"). Boxes, rules, polygons and circles
+    are not."""
+    return (curves > 0 and subpaths >= 2) or curves >= GLYPH_MIN_CURVES
 
 
 def _content_tokens(data: bytes):
@@ -809,6 +821,7 @@ class _Interpreter:
         marked: list[tuple[str, int | None, str | None]] = []  # (tag, mcid, artifact type)
         tm = tlm = IDENTITY
         path: list[tuple[float, float]] = []  # device points of the current path
+        shape = [0, 0]  # the current path's subpaths, curve segments
         font_res = f.rdict(resources.get("Font"))
         cs_res = f.rdict(resources.get("ColorSpace"))
         xobjects = f.rdict(resources.get("XObject"))
@@ -878,9 +891,12 @@ class _Interpreter:
                     marked.pop()
             elif op in _PATH_OPS:
                 path = self._path(path, op, ops, gs.ctm)
+                shape[0] += op in (b"m", b"re")
+                shape[1] += op in (b"c", b"v", b"y")
             elif op in _PAINT_OPS:
                 if op in _FILL_OPS and path:
-                    self._fill(page, path, gs, marked)
+                    self._fill(page, path, gs, marked, _glyph_like(*shape))
+                shape = [0, 0]
                 if op in _STROKE_OPS and path:
                     xs, ys = [p[0] for p in path], [page.height - p[1] for p in path]
                     page.strokes.append((min(xs) - 1, min(ys) - 1, max(xs) + 1, max(ys) + 1))
@@ -902,11 +918,12 @@ class _Interpreter:
         return path + [apply(ctm, px, py) for px, py in points]
 
     def _fill(self, page: _Page, path: list[tuple[float, float]], gs: _GState,
-              marked: list[tuple[str, int | None, str | None]]) -> None:
+              marked: list[tuple[str, int | None, str | None]], glyph_like: bool) -> None:
         xs, ys = [p[0] for p in path], [page.height - p[1] for p in path]
         self.counter[0] += 1
         page.fills.append(Fill(page.index, (min(xs), min(ys), max(xs), max(ys)), gs.fill,
-                               self.counter[0], any(t == "Artifact" for t, _m, _a in marked)))
+                               self.counter[0], any(t == "Artifact" for t, _m, _a in marked),
+                               glyph_like))
 
     def _font(self, font_res: dict, name: object) -> _Font | None:
         ref = font_res.get(str(name)) if isinstance(name, Name) else None

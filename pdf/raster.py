@@ -2,7 +2,9 @@
 pdf/raster.py
 Page rasters for the ATS checker's deep tier: how much of the ink on each page
 is not explained by text, filled shapes, strokes or images. Ink that nothing
-explains is likely text drawn as outlines or pictures, which an ATS can't read.
+explains is likely text drawn as outlines, which an ATS can't read: filled
+paths shaped like letters (pdf/read.py: Fill.glyph_like) explain nothing.
+Images do (the fast tier's ``images`` rule reports them).
 
 Renders with QtPdf (PDFium) at RASTER_DPI on the calling (worker) thread and
 reads the grayscale pixels in pure Python, so it runs only in the deep tier,
@@ -25,7 +27,7 @@ MARGIN_PT = 1.5  # boxes are grown by this much (antialiasing, glyph overhang)
 
 def _boxes(page) -> list[tuple[float, float, float, float]]:
     boxes = [r.box for r in page.runs if r.text.strip() or r.unmapped]
-    boxes += [f.rect for f in page.fills]
+    boxes += [f.rect for f in page.fills if not f.glyph_like]
     boxes += list(page.strokes)
     boxes += [i.rect for i in page.images]
     return boxes

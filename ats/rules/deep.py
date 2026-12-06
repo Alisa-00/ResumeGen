@@ -14,6 +14,9 @@ from ats.rules._base import Issue, rule
 
 UNEXPLAINED_SHARE = 0.05  # of a page's ink
 UNEXPLAINED_MIN_PX = 60  # at pdf/raster.py's resolution (~2 lines of text)
+# What the PDF reader must have read for a raster to mean anything: without the
+# page's runs or their fonts, every glyph would look like unexplained ink.
+RASTER_NEEDS = ("content", "fonts")
 
 
 @rule("template-robustness", "template", "warn", "The template copes with other resumes",
@@ -52,8 +55,8 @@ def template_robustness(inp: CheckInput) -> Iterator[Issue]:
 @rule("text-as-graphics", "template", "warn", "All visible text is real text", tier="deep")
 def text_as_graphics(inp: CheckInput) -> Iterator[Issue]:
     deep = inp.deep
-    if deep is None:
-        return
+    if deep is None or inp.doc is None or not inp.doc.supports(*RASTER_NEEDS):
+        return  # unknown means silent: a reader limit is not a resume problem
     for raster in deep.rasters:
         if raster.unexplained >= UNEXPLAINED_MIN_PX and \
                 raster.unexplained >= UNEXPLAINED_SHARE * max(raster.ink, 1):

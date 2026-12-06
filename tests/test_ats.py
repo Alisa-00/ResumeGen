@@ -713,6 +713,21 @@ def test_parsed_jobs() -> None:
                        "Example Corp | Senior Software Engineer")
     found = findings(settled(pages=pages), "parsed-jobs")
     assert {f.title for f in found} == {"Job title read wrongly"}, found
+    main = sample_main()
+    current, past = (job["uid"] for job in _sec(main, "experience")["items"][:2])
+    for old, new, title, location in (
+            ("Mar 2022 – Present", "Mar 2021 – Present", "Start date not recognised",
+             Location("experience", current, "start_date")),
+            ("Mar 2022 – Present", "Mar 2022 – 2023", "Current job not recognised",
+             Location("experience", current)),
+            ("Sep 2018 – Feb 2022", "Sep 2018 – Feb 2021", "End date not recognised",
+             Location("experience", past, "end_date"))):
+        found = findings(settled(main=main, pages=_text_edit(old, new)), "parsed-jobs")
+        assert [(f.title, f.location) for f in found] == [(title, location)], (new, found)
+    # a job without a start date: job-fields reports it, the comparison is skipped
+    undated = _edited(lambda m: _job(m, 1).update(start_date=""))
+    assert not findings(settled(main=undated, pages=_text_edit("Sep 2018 – Feb 2022", "")),
+                        "parsed-jobs")
 
 
 def test_parsed_education() -> None:
@@ -746,6 +761,17 @@ def test_template_robustness() -> None:
     failed = DeepFacts((VariantResult("minimal", "a minimal resume", (),
                                       error="TemplateError: boom"),), ())
     expect(make(deep=failed), "template-robustness", "warn", text="doesn't render")
+
+
+def test_a_variant_that_fails_is_reported() -> None:
+    from resume.fixtures import Variant, run_variant
+
+    def broken_template(main: dict) -> None:
+        main["style"]["files"] = {"main.typ": '#panic("boom")'}
+
+    result = run_variant(Variant("broken", "a broken variant", broken_template),
+                         sample_main(), {})
+    assert result.error and "boom" in result.error and not result.new_findings, result
 
 
 def test_cancellation() -> None:
@@ -786,9 +812,30 @@ def test_deep_facts_stop_soon_when_stale() -> None:
 
 def test_text_as_graphics() -> None:
     clean = DeepFacts((), (PageRaster(0, 5000, 0, None),))
-    assert not findings(make(deep=clean), "text-as-graphics")
+    assert not findings(settled(deep=clean), "text-as-graphics")
     outlined = DeepFacts((), (PageRaster(0, 5000, 900, (10, 10, 200, 40)),))
-    expect(make(deep=outlined), "text-as-graphics", "warn", text="Page 1")
+    expect(settled(deep=outlined), "text-as-graphics", "warn", text="Page 1")
+    assert not findings(make(deep=outlined), "text-as-graphics"), "no PdfDoc: unknown"
+    # the reader couldn't read the page: no runs, so all ink looks unexplained
+    for problem in ("content: page too large", "fonts: encoding WinAnsi-X"):
+        blind = replace(sample_doc(), unsupported=(problem,))
+        everything = DeepFacts((), (PageRaster(0, 5000, 5000, (20, 20, 570, 570)),))
+        assert not findings(settled(blind, deep=everything), "text-as-graphics"), problem
+
+
+def test_unreadable_pages_are_not_rastered() -> None:
+    """deep_facts doesn't raster pages the reader couldn't read."""
+    import resume.fixtures as fixtures
+
+    rendered = render_full(json.dumps(sample_main()))
+    blind = replace(sample_doc(), pages=tuple(replace(p, runs=()) for p in sample_doc().pages),
+                    unsupported=("content: page too large",))
+    variants, fixtures.VARIANTS = fixtures.VARIANTS, ()
+    try:
+        assert fixtures.deep_facts(rendered, blind).rasters == ()
+        assert fixtures.deep_facts(rendered, sample_doc()).rasters, "readable: rastered"
+    finally:
+        fixtures.VARIANTS = variants
 
 
 def test_every_rule_has_a_failing_case() -> None:

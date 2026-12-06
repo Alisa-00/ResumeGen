@@ -28,6 +28,7 @@ from dataclasses import dataclass
 
 from ats.cancel import Cancelled, cancel_when, checkpoint
 from ats.headings import REQUIRED_HEADINGS
+from ats.rules.deep import RASTER_NEEDS
 
 
 StaleCheck = Cancelled  # the resume changed while the deep tier ran
@@ -217,7 +218,7 @@ def deep_facts(rendered, doc, stale: Callable[[], bool] | None = None) -> DeepFa
             results.append(run_variant(variant, rendered.main, baseline))
         checkpoint()
         rasters: tuple = ()
-        if doc is not None:
+        if doc is not None and doc.supports(*RASTER_NEEDS):
             from pdf.raster import raster_pages
 
             rasters = raster_pages(rendered.pdf, doc)

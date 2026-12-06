@@ -165,6 +165,23 @@ def test_fills_strokes_and_background() -> None:
     assert page.background(5, 190, run.order) == (1.0, 1.0, 1.0)
 
 
+def test_glyph_like_fills() -> None:
+    """Filled paths shaped like letters (curved, with holes, or many curves)
+    are told apart from boxes, rules, circles and polygons."""
+    ring = (b"10 10 m 10 20 15 25 20 25 c 25 25 30 20 30 10 c 30 0 25 -5 20 -5 c "
+            b"15 -5 10 0 10 10 c h 15 10 m 15 15 18 18 20 18 c 22 18 25 15 25 10 c "
+            b"25 5 22 2 20 2 c 18 2 15 5 15 10 c h f*")
+    s_shape = b"40 0 m " + b" ".join(b"%d %d %d %d %d %d c" % (40 + i, i, 41 + i, i + 1, 42 + i, i)
+                                     for i in range(10)) + b" h f"
+    circle = (b"100 10 m 100 15 104 20 110 20 c 116 20 120 15 120 10 c "
+              b"120 5 116 0 110 0 c 104 0 100 5 100 10 c h f")
+    content = (ring + b"\n" + s_shape + b"\n" + circle + b"\n"
+               b"0 100 300 50 re f\n0 90 m 300 90 l 300 91 l 0 91 l h f\n"
+               b"0 0 m 10 0 l 5 8 l h 20 0 m 30 0 l 25 8 l h f")
+    fills = read_pdf(build_pdf(content)).pages[0].fills
+    assert [f.glyph_like for f in fills] == [True, True, False, False, False, False], fills
+
+
 def test_strings_escapes_and_inline_image() -> None:
     content = (b"BT /F1 10 Tf 10 150 Td (a\\(b\\)c \\101\\102 (nested) \\\\) Tj ET\n"
                b"BI /W 2 /H 2 /BPC 8 /CS /G ID \x00\xff\x10EI\x00 EI\n"

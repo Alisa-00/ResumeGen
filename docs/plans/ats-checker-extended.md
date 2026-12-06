@@ -411,6 +411,16 @@ from the text above:
   fast and settled tiers; the deep tier is covered by `tests/test_ats.py` and
   the scheduling tests. Results: every expected rule found (table in
   `docs/perf/preview-baseline.md`).
+- **Coverage follow-up (2026-12-06):** `text-as-graphics` fired on every
+  glyph when the reader couldn't read a page (`content` / `fonts` in
+  `unsupported`): it now stays silent, and `deep_facts` doesn't raster such
+  pages (`ats/rules/deep.py:RASTER_NEEDS`). It also could not see outlined
+  text, because every filled path counted as explained ink: the reader now
+  marks letter-shaped fills (`Fill.glyph_like`) and the raster ignores them.
+  The corpus runs the deep tier, has an `also` list (any other extended
+  finding fails), and gained `outlined-text` and `narrow-headings`; the date-format
+  precision gate and the default PDF's byte identity
+  (`tests/golden/default-pdf.json`) are now tests.
 - **Tests:** settled rules are tested on the sample's real `PdfDoc` with
   edited runs / fills / links (`tests/test_ats.py`), not on hand-built
   templates in `tests/test_ats_pdf.py`. Matrix rows: `pdf.read_pdf`,

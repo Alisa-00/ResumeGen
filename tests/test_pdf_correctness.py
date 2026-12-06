@@ -15,6 +15,10 @@ Checks (both fixtures):
     stays inside them and reaches the left margin
   - the same reading order, links and margins hold for US Letter paper and for
     non-default layout options (labels, dates below, skills as a list)
+  - with default layout options the PDF is byte-identical to tests/golden/
+    default-pdf.json (timestamps / IDs masked; skipped with another typst or
+    font set). After an intended change:
+        uv run python tests/test_pdf_correctness.py --update-golden
 Reported, not asserted:
   - font families used when the chosen font is missing (fontconfig fallback)
 """
@@ -308,6 +312,72 @@ def test_layout_strings_are_literal() -> None:
     assert _norm("#set page(width: 1pt) *x*") in text and "#[]" in text, text[:300]
 
 
+# ── byte identity of the default PDF ──────────────────────────────────
+
+GOLDEN = ROOT / "tests" / "golden" / "default-pdf.json"
+_MASKS = (  # what changes between two renders of the same resume
+    (rb"\d{4}-\d\d-\d\dT[\d:.+\-Z]+", b"T"),  # XMP dates
+    (rb"D:\d{14}[^)]*", b"D"),  # /CreationDate, /ModDate
+    (rb"/ID\s*\[[^\]]*\]", b"/ID"),
+    (rb"<[0-9A-Fa-f]{32}>", b"<ID>"),
+    (rb"uuid:[0-9a-f-]+", b"uuid"),
+    (rb"(<xmpMM:(?:Instance|Document)ID>)[^<]*", rb"\1"),  # random per process
+)
+
+
+def _masked_sha(pdf: bytes) -> str:
+    import hashlib
+
+    for pattern, repl in _MASKS:
+        pdf = re.sub(pattern, repl, pdf)
+    return hashlib.sha256(pdf).hexdigest()
+
+
+def _default_pdfs() -> dict[str, bytes]:
+    """The built-in template with default layout options: the fixtures and
+    the template editor's sample."""
+    from resume.sample import sample_main
+
+    pdfs = {size: _render_fixture(_fixture(size)) for size in SIZES}
+    pdfs["sample"] = render_main(json.dumps(sample_main()))
+    return pdfs
+
+
+def _environment(pdfs: dict[str, bytes]) -> dict:
+    """What the bytes depend on besides the template: the compiler and fonts."""
+    import importlib.metadata
+
+    fonts = sorted(set().union(*(_fonts(pdf)[2] for pdf in pdfs.values())))
+    return {"typst": importlib.metadata.version("typst"), "fonts": fonts}
+
+
+def update_golden() -> None:
+    pdfs = _default_pdfs()
+    again = _default_pdfs()
+    shas = {name: _masked_sha(pdf) for name, pdf in pdfs.items()}
+    assert shas == {name: _masked_sha(pdf) for name, pdf in again.items()}, \
+        "two renders differ after masking: extend _MASKS"
+    GOLDEN.write_text(json.dumps({**_environment(pdfs), "sha256": shas}, indent=2) + "\n",
+                      encoding="utf-8")
+    print(f"wrote {GOLDEN}")
+
+
+def test_default_pdf_is_byte_identical() -> None:
+    """With default layout options the PDF must not change (AGENTS.md,
+    "Modifying the Resume Template"): timestamps and IDs masked. After an
+    intended change, run with --update-golden and commit the file."""
+    golden = json.loads(GOLDEN.read_text(encoding="utf-8"))
+    pdfs = _default_pdfs()
+    env = _environment(pdfs)
+    if env != {k: golden[k] for k in env}:
+        print(f"  SKIP byte identity: golden made with {golden['typst']} / "
+              f"{golden['fonts']}, here {env['typst']} / {env['fonts']}")
+        return
+    changed = [name for name, pdf in pdfs.items() if _masked_sha(pdf) != golden["sha256"][name]]
+    assert not changed, (f"the default PDF changed for {changed}; if intended, run "
+                         "tests/test_pdf_correctness.py --update-golden")
+
+
 # ── reports (informational) ───────────────────────────────────────────
 
 
@@ -324,6 +394,9 @@ def report_font_fallback() -> None:
 
 
 def main() -> int:
+    if "--update-golden" in sys.argv:
+        update_golden()
+        return 0
     print(f"artifacts: {_tmp}")
     tests = [v for k, v in globals().items() if k.startswith("test_") and callable(v)]
     failed = 0

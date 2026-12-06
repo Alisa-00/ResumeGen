@@ -342,7 +342,7 @@ Setup and isolation (local DB, sync config, server snapshots): see
 uv run python tests/test_ats.py               # rules, report, offline guard (no Qt)
 uv run python tests/test_ats_pdf.py           # checker on rendered PDFs (QtPdf, offscreen)
 uv run python tests/test_pdf_reader.py        # the checker's PDF reader (no Qt)
-uv run python tests/test_ats_corpus.py --table # crafted bad templates: recall, default precision
+uv run python tests/test_ats_corpus.py --table # crafted bad templates, all tiers: recall, precision
 uv run python tests/test_template_editor.py   # template editor (offscreen)
 QT_QPA_PLATFORM=offscreen uv run python tools/bench_preview.py --typing --interval 125 50 --chars 40
 ```
@@ -352,7 +352,7 @@ QT_QPA_PLATFORM=offscreen uv run python tools/bench_preview.py --typing --interv
 | Live preview latest-wins; statuses | `test_preview_scheduling.py` (incl. preview before report, stale reports dropped, one final report while typing fast) |
 | Check doesn't delay the paint; budgets | `tools/bench_preview.py --typing` (`paint`, loop lag, `ats` stage) |
 | Deferred save, Download, section controls, Refresh, clone | `test_preview_scheduling.py`, `test_entry_points.py`, `test_clone.py` |
-| Built-in template unchanged with default options | byte comparison during the split (metadata masked); `test_pdf_correctness.py`, `test_resume_doc_parity.py` |
+| Built-in template unchanged with default options | `test_pdf_correctness.py::test_default_pdf_is_byte_identical` (masked hashes vs `tests/golden/default-pdf.json`, equal to the pre-extension `b070045` output), `test_resume_doc_parity.py` |
 | US Letter / non-default layout keep order, links, margins; labels literal | `test_pdf_correctness.py::test_layout_*` |
 | Old template rows (NULL layout / files), snapshot precedence, Settings combo | `test_resume_doc.py` (template style tests), `test_template_editor.py::test_settings_lists_templates_saved_here` |
 | 1.0 documents: no diff, no Refresh conflict; clone verbatim | `test_resume_doc.py::test_1_0_doc_loads_without_diff_or_conflict`, `::test_clone_copies_template_style_verbatim` |
@@ -361,7 +361,7 @@ QT_QPA_PLATFORM=offscreen uv run python tools/bench_preview.py --typing --interv
 | Template editor: layout, source, errors, package import, save, prompts | `test_template_editor.py` |
 | No network | `test_ats.py` (AST import scan, sockets patched), `test_ats_pdf.py`, `test_template_editor.py` |
 | Settled then deep tier after the fast report, no dimming; an edit stops the deep tier within ms; long resumes skip it | `test_preview_scheduling.py::test_settled_*`, `::test_change_before_settling_*`, `::test_deep_tier_*`, `::test_edit_stops_the_deep_tier`, `::test_long_resumes_skip_the_deep_tier`; `test_ats.py::test_cancellation`, `::test_deep_facts_stop_soon_when_stale`; `tools/bench_preview.py --typing --pause 470` |
-| Extended rules: each found, none on the built-in template | `test_ats.py` (per rule), `test_ats_corpus.py` (crafted templates, 5 layouts of the default) |
+| Extended rules: each found, none on the built-in template | `test_ats.py` (per rule), `test_ats_corpus.py` (crafted templates in every tier incl. deep; no finding outside `expect` + `also`; the default in 5 layouts, and sample / typical / large in every date format) |
 | PDF reader on Typst output and damaged input | `test_pdf_reader.py`, `test_matrix.py` (`pdf.read_pdf`, `ats.simparse.parse`, `ats.check(settled)`) |
 | Settled tier budget | `tools/bench_preview.py` (`settled` stage: 60 / 90 ms) |
 

@@ -31,7 +31,7 @@ uv run python tests/test_sync.py              # sync (no PySide6 needed)
 uv run python tests/test_clone.py             # application cloning
 uv run python tests/test_resume_doc.py        # resume document: loader, reset, promote, refresh, 1.0 migration
 uv run python tests/test_resume_doc_parity.py # new + migrated docs render the pre-1.0 view models (tests/golden/)
-uv run python tests/test_pdf_correctness.py   # PDF output, incl. margins
+uv run python tests/test_pdf_correctness.py   # PDF output, incl. margins; default PDF byte-identical (tests/golden/)
 uv run python tests/test_preview_scheduling.py  # preview render/save scheduling
 uv run python tests/test_entry_points.py      # wizard: new / open / clone, item controls, refresh
 uv run python tests/test_matrix.py --quiet    # edge-value matrix: every call x happy/zero/null/min/max
@@ -39,7 +39,7 @@ uv run python tests/test_matrix_ui.py --quiet # same for user actions (Qt, offsc
 uv run python tests/test_ats.py               # ATS rules, report, offline guard (no Qt)
 uv run python tests/test_ats_pdf.py           # ATS checker on rendered PDFs (QtPdf, offscreen)
 uv run python tests/test_pdf_reader.py        # pdf/read.py: Typst output, operators, damaged input
-uv run python tests/test_ats_corpus.py        # crafted bad templates: recall + default precision (--table)
+uv run python tests/test_ats_corpus.py        # crafted bad templates, all tiers: recall + precision (--table)
 uv run python tests/test_template_editor.py   # template editor (offscreen)
 ```
 
@@ -348,9 +348,12 @@ page; 0 mm is supported.
 Layout options (`style.layout`) are read with `opt(key, default)`, so data
 without them still renders. **With default options the PDF must stay
 byte-identical** to before (apart from its timestamps / IDs): existing
-templates and documents rely on it. Keep an `ats-mark(kind)` before each
-section (the ATS checker's section positions). Run
-`tests/test_pdf_correctness.py`, `tests/test_ats_pdf.py` and
+templates and documents rely on it. `tests/test_pdf_correctness.py` compares
+masked hashes of the sample and the perf fixtures with
+`tests/golden/default-pdf.json` (skipped under another typst version or font
+set); only after an intended change, regenerate it with `--update-golden`.
+Keep an `ats-mark(kind)` before each section (the ATS checker's section
+positions). Run `tests/test_pdf_correctness.py`, `tests/test_ats_pdf.py` and
 `tests/test_ats_corpus.py` after changes.
 
 ### Templates
@@ -437,7 +440,10 @@ show a verdict bar (pass / warn / fail) and, under Details, the findings with
   XObjects, marked content (artifacts, MCIDs), the structure tree, link
   annotations. Anything else is listed in `PdfDoc.unsupported` and the rules
   that need it skip (`doc.supports(...)`): never a false finding. Only
-  `PdfReadError` escapes. Limits: `MAX_PAGES`, `MAX_CONTENT_BYTES`.
+  `PdfReadError` escapes. Limits: `MAX_PAGES`, `MAX_CONTENT_BYTES`. Filled
+  paths shaped like letters are `Fill.glyph_like`: the deep tier's raster
+  counts their ink as unexplained (`text-as-graphics`, outlined text); images
+  stay explained (the fast `images` rule reports them).
 - **Scopes / severities**: rule scope `template` (parse rules on the extracted
   text, template rules on style / layout) or `content` (the resume's data).
   The resume editor runs `scope="all"`, the template editor `"template"`.
@@ -459,9 +465,12 @@ show a verdict bar (pass / warn / fail) and, under Details, the findings with
      edit the sample's `PdfDoc`, see `settled()` / `edit_runs()` there).
   4. Precision: the built-in template must give no finding from it on the
      sample and the perf fixtures, in every date format and layout option
-     (`tests/test_ats_corpus.py` checks the default case); if it detects a
+     (`tests/test_ats_corpus.py` checks it in every tier); if it detects a
      template problem, add a case to `tests/ats_corpus/` (a `case.json` with
      `expect`, plus a `patch` of the built-in files or whole `.typ` files).
+     A case may trigger no extended rule outside `expect` and `also` (other
+     findings the case rightly causes), so add your rule to `also` where it
+     rightly fires on an existing case.
   5. If its `Location` is new, make Show handle it
      (`StepPreview.show_location`, `TemplateEditor.show_location`).
 - **Offline rule**: `ats/`, `pdf/extract.py`, `pdf/read.py`, `pdf/raster.py`,

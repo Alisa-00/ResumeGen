@@ -9,16 +9,20 @@ Each tests/ats_corpus/<case>/ is a template with a known ATS problem, built
 on the built-in template (templates/typst/default/):
 
   - case.json: ``about``; ``expect`` (rule ids that must fire); optional
+    ``also`` (extended rules the case rightly triggers besides its subject,
+    e.g. the misread name of a contact block in the page header); optional
     ``patch`` ({file: [[old, new], ...]}, each ``old`` found exactly once in
     the built-in file); optional ``absent: "extended"`` (none of the rules
     added by the extended checker may fire: the precision case) and
     ``layouts`` (layout options to render the case with, one render each).
-  - any *.typ: replaces the built-in file of that name.
+  - any *.typ: replaces the built-in file of that name, or adds a file.
 
-The sample resume is rendered with the case's files and checked in the fast
-and settled tiers (scope "all"). Recall: every expected rule fires.
-Precision: the default case, in every listed layout, gets none of the
-extended rules.
+The sample resume is rendered with the case's files and checked in every
+tier the editor would run (fast, settled, and deep for up to DEEP_MAX_PAGES
+pages; scope "all"). Recall: every expected rule fires. Precision: a case
+gets no extended rule outside ``expect`` + ``also``; the built-in template
+gets none, in every listed layout, in every date format, on the sample and
+the perf fixtures.
 """
 
 from __future__ import annotations
@@ -41,10 +45,13 @@ sys.path.insert(0, str(ROOT))
 from PySide6.QtGui import QGuiApplication  # noqa: E402
 
 from ats import RULES, Report  # noqa: E402
-from resume.render import check_rendered, render_full  # noqa: E402
+from resume.render import check_rendered, checked_page_count, render_full  # noqa: E402
 from resume.sample import sample_main  # noqa: E402
 from templates.files import builtin_files  # noqa: E402
 from tests.test_ats import NoNetwork  # noqa: E402
+from tools.perf_fixtures import SIZES, build_fixture  # noqa: E402
+from ui.render_loop import DEEP_MAX_PAGES  # noqa: E402
+from ui.views.settings import DATE_FORMAT_OPTIONS  # noqa: E402
 
 _app = QGuiApplication.instance() or QGuiApplication(sys.argv)
 CORPUS = ROOT / "tests" / "ats_corpus"
@@ -80,17 +87,21 @@ def case_files(name: str) -> tuple[dict, dict[str, str]]:
     return case, files
 
 
-def check_case(files: dict[str, str] | None, layout: dict | None = None) -> Report:
-    """The sample resume rendered with ``files`` (None: the built-in source),
-    checked in the fast and settled tiers."""
-    main = copy.deepcopy(sample_main())
+def check_case(files: dict[str, str] | None, layout: dict | None = None,
+               main: dict | None = None) -> Report:
+    """``main`` (default: the sample resume) rendered with ``files`` (None:
+    the built-in source), checked in the tiers the editor runs on it."""
+    main = copy.deepcopy(main or sample_main())
     style = main.setdefault("style", {})
     style["files"] = files
     if layout:
         style["layout"] = {**(style.get("layout") or {}), **layout}
     rendered = render_full(json.dumps(main))
-    fast = check_rendered(rendered, today=TODAY)
-    return fast.merge(check_rendered(rendered, today=TODAY, tier="settled"))
+    report = check_rendered(rendered, today=TODAY)
+    report = report.merge(check_rendered(rendered, today=TODAY, tier="settled"))
+    if (checked_page_count(rendered) or 0) <= DEEP_MAX_PAGES:
+        report = report.merge(check_rendered(rendered, today=TODAY, tier="deep"))
+    return report
 
 
 _results: dict[str, set[str]] = {}
@@ -116,7 +127,7 @@ def test_corpus_is_well_formed() -> None:
     for name in names:
         case, _files = case_files(name)  # patches apply exactly once
         assert case.get("about"), name
-        unknown = set(case.get("expect") or []) - known
+        unknown = (set(case.get("expect") or []) | set(case.get("also") or [])) - known
         assert not unknown, f"{name}: unknown rule ids {unknown}"
 
 
@@ -130,6 +141,16 @@ def test_every_problem_is_found() -> None:
     assert not missed, f"(missed, found): {missed}"
 
 
+def test_no_case_gets_an_unexpected_finding() -> None:
+    extra = {}
+    for name in case_names():
+        case, _files = case_files(name)
+        allowed = set(case.get("expect") or []) | set(case.get("also") or [])
+        if results(name) & EXTENDED - allowed:
+            extra[name] = sorted(results(name) & EXTENDED - allowed)
+    assert not extra, f"extended rules outside expect / also: {extra}"
+
+
 def test_default_template_gets_no_extended_finding() -> None:
     case, files = case_files("default")
     assert case.get("absent") == "extended"
@@ -137,6 +158,21 @@ def test_default_template_gets_no_extended_finding() -> None:
         for source in (None, files):  # the built-in path, and the same files materialized
             found = check_case(source, layout).rule_ids() & EXTENDED
             assert not found, f"layout {layout}: {sorted(found)}"
+
+
+def test_builtin_template_precision_in_every_date_format() -> None:
+    """The sample and the perf fixtures, in every date format the app offers
+    (new documents default to YYYY): no extended finding."""
+    mains = {"sample": sample_main()}
+    mains |= {size: build_fixture(_tmp / f"{size}.db", size).doc["main"] for size in SIZES}
+    found = {}
+    for name, main in mains.items():
+        for date_format, _label in DATE_FORMAT_OPTIONS:
+            main["style"]["date_format"] = date_format
+            extended = check_case(None, main=main).rule_ids() & EXTENDED
+            if extended:
+                found[f"{name} {date_format}"] = sorted(extended)
+    assert not found, found
 
 
 def test_corpus_runs_offline() -> None:
@@ -155,7 +191,10 @@ def table() -> str:
         want = set(case.get("expect") or [])
         found = results(name) & EXTENDED
         hit = len(want & results(name))
-        recall = f"{hit}/{len(want)}" if want else ("clean" if not found else "FALSE POSITIVE")
+        unexpected = found - want - set(case.get("also") or [])
+        recall = f"{hit}/{len(want)}" if want else "clean"
+        if unexpected:
+            recall += f", FALSE POSITIVE: {', '.join(sorted(unexpected))}"
         rows.append(f"| {name} | {', '.join(sorted(want)) or '—'} | "
                     f"{', '.join(sorted(found)) or '—'} | {recall} |")
     return "\n".join(rows)

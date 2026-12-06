@@ -2,4 +2,5 @@
  "patch": {"main.typ": [
    ["#if enabled(\"contact\") { ats-mark(\"contact\"); contact-block(data.contact) }",
     "#set page(header: align(center)[#data.contact.name · #data.contact.email · #data.contact.phone], margin: (top: 25mm))"]]},
- "expect": ["header-footer"]}
+ "expect": ["header-footer"],
+ "also": ["parsed-contact"]}
