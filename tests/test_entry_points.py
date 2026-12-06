@@ -242,6 +242,10 @@ def test_item_controls_reset_and_promote() -> None:
     step.library_changed.connect(lambda: changes.append(True))
 
     assert item.controls.isHidden(), "controls hidden while unmodified"
+    for btn in (item.controls.reset_btn, item.controls.promote_btn):
+        # painted icons, and a size the app-wide QPushButton padding can't squeeze
+        assert not btn.icon().isNull() and not btn.text(), btn.toolTip()
+        assert btn.minimumWidth() >= 40 and btn.maximumWidth() >= 40, btn.minimumSize()
     item.edit.insertPlainText(" Reset me")
     assert not item.controls.isHidden()
     item.controls.reset_btn.click()
@@ -317,6 +321,38 @@ def test_sections_enable_and_reorder() -> None:
     assert next(s for s in doc["main"]["sections"] if s["kind"] == "projects")["items"], \
         "disabled sections keep their content"
     step.close()
+
+
+# ── applications view ─────────────────────────────────────────────────
+
+
+def test_details_panel_switching_with_referrals() -> None:
+    """Switching cards rebuilds the referral rows. Rows used to be deleted while
+    still in the layout, which corrupted the heap (segfault within a few hundred
+    switches; every run crashed before the fix)."""
+    from ui.views.applications import _DetailsPanel
+
+    db, profile_id = _fixture()
+    ids = [db.create_application(profile_id=profile_id, status_id=1, position_name="P",
+                                 company_name=name, resume_doc="{}") for name in "AB"]
+    for n in range(3):
+        db.add_application_referral(application_id=ids[0], name=f"R{n}", email="r@x.y")
+    apps = [db.get_application(i) for i in ids]
+    panel = _DetailsPanel(db)
+    panel.show()
+    for i in range(300):
+        panel.set_application(apps[i % 2])
+        _spin(lambda: False, timeout_ms=2)
+    panel.set_application(apps[0])
+    layout = panel.layout()
+    rows = [w for w, _ in panel._referral_labels]
+    assert len(rows) == 3
+    positions = [layout.indexOf(w) for w in rows]
+    assert positions == sorted(positions) and positions[-1] + 1 == layout.indexOf(
+        panel._add_ref_btn), "rows sit just above + Add"
+    panel.clear()
+    assert panel._referral_labels == [] and all(layout.indexOf(w) == -1 for w in rows)
+    panel.close()
 
 
 # ── runner ────────────────────────────────────────────────────────────

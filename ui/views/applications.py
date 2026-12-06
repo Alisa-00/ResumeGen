@@ -527,6 +527,7 @@ class _DetailsPanel(QWidget):
         """)
         add_ref_btn.clicked.connect(self._on_add_referral)
         outer.addWidget(add_ref_btn)
+        self._add_ref_btn = add_ref_btn  # referral rows are inserted just above it
 
         outer.addStretch()
 
@@ -611,35 +612,32 @@ class _DetailsPanel(QWidget):
             if referral:
                 self._on_edit_referral(referral)
 
-    def _load_referrals(self):
-        # Clear existing referral widgets from the sidebar
-        for widget, ref_id in self._referral_labels:
+    def _clear_referral_rows(self) -> None:
+        """Take the referral rows out of the layout, then delete them.
+
+        Rows used to stay in the layout until their deferred delete, and the
+        old "+ Add" lookup walked the layout with itemAt() from Python. A
+        QLayoutItem is not a QObject, so PySide is not told when Qt frees it;
+        wrappers for freed items corrupted the heap and crashed the app a few
+        card switches later. Removing the rows first and finding the button
+        with indexOf() each fix it on their own.
+        """
+        outer = self.layout()
+        for widget, _ref_id in self._referral_labels:
+            outer.removeWidget(widget)
+            widget.hide()
             widget.deleteLater()
         self._referral_labels.clear()
 
+    def _load_referrals(self):
+        self._clear_referral_rows()
         if self._app_id is None:
             return
 
-        # Get the layout (outer is the sidebar layout)
+        # Insert the rows just above the "+ Add" button. indexOf() on the
+        # widget avoids walking the layout's items from Python.
         outer = self.layout()
-        if not outer:
-            return
-
-        # Find the index of the "+ Add" button to insert before it
-        add_btn_index = -1
-        for i in range(outer.count()):
-            item = outer.itemAt(i)
-            widget = item.widget() if item else None
-            if isinstance(widget, QPushButton) and widget.text() == "+ Add":
-                add_btn_index = i
-                break
-
-        # If we found it, insert referrals before it
-        if add_btn_index > 0:
-            insert_index = add_btn_index
-        else:
-            # Otherwise insert before the stretch at the end
-            insert_index = outer.count() - 1
+        insert_index = outer.indexOf(self._add_ref_btn)
 
         referrals = self.db.get_application_referrals(self._app_id)
         for i, referral in enumerate(referrals):
@@ -763,10 +761,7 @@ class _DetailsPanel(QWidget):
         self.date_last_updated_lbl.setVisible(False)
         self.date_created_lbl.setVisible(False)
 
-        # Clear referrals
-        for widget, ref_id in self._referral_labels:
-            widget.deleteLater()
-        self._referral_labels.clear()
+        self._clear_referral_rows()
 
     def _on_company_clicked(self, event):
         """Handle click on company label to open edit dialog."""
