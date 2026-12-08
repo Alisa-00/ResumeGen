@@ -47,7 +47,11 @@ NETWORK_MODULES = {"socket", "ssl", "http", "urllib", "requests", "httpx", "ftpl
 # Modules that must never reach the network (§4.1 of the plan).
 OFFLINE_PATHS = ["ats", "resume/sample.py", "pdf/extract.py", "templates/files.py",
                  "ui/ats", "ui/render_loop.py", "ui/editor_frame.py", "ui/template_editor",
-                 "pdf/read.py", "pdf/raster.py", "resume/fixtures.py"]
+                 "pdf/read.py", "pdf/raster.py", "resume/fixtures.py", "ats_online"]
+# The online checks' one network module (docs/plans/ats-online.md §8); every
+# other module of ats_online/ is offline. tests/test_ats_online.py scans the
+# whole repository for any other network import.
+NETWORK_ALLOWED = {"ats_online/transport.py"}
 
 
 # ── helpers ──────────────────────────────────────────────────────────────
@@ -854,7 +858,7 @@ def _python_files() -> list[Path]:
         path = ROOT / rel
         assert path.exists(), f"offline-checked path missing: {rel}"
         files += sorted(path.rglob("*.py")) if path.is_dir() else [path]
-    return files
+    return [f for f in files if f.relative_to(ROOT).as_posix() not in NETWORK_ALLOWED]
 
 
 def test_no_network_imports() -> None:

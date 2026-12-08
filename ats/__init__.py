@@ -19,17 +19,15 @@ Rules run in tiers (Rule.tier), each with the facts it needs:
     page rasters.
 Qt-free, no I/O, no network: rules see only CheckInput.
 
-Constraints for a future online checker (nothing of it is built yet):
+Online checks (ats_online/, docs/plans/ats-online.md) build on this:
   - Rules see only CheckInput, never the database or the file system. Keep it so.
-  - Online providers are opt-in, off by default, and configured per machine
-    (like sync/config.py's ~/.resume_orchestrator_sync.json), never in
-    app_settings, which is synced.
-  - A provider only ever receives a GarbledInput made locally by a garbler: PII
-    (name, email, phone, URLs, organization / school / project names, location)
-    replaced by consistent placeholders, keeping structure, dates and lengths.
-    The reverse map stays local, so remote Finding locations and texts map back.
-  - Report.to_json() and Finding stay stable, serializable dataclasses, so
-    remote results can be expressed as Findings.
+  - Providers are opt-in, off by default, configured per machine
+    (~/.resumegen_ats_online.json), never in app_settings, which is synced.
+  - A provider only ever receives an anonymized copy the user reviewed (names,
+    contact details, organizations, schools, projects, locations replaced;
+    dates shifted). The reverse map stays local, so remote findings map back.
+  - Report.to_json() and Finding stay stable, serializable dataclasses:
+    remote results are expressed as Findings (rule_id "online:<provider>:<code>").
 """
 
 from __future__ import annotations

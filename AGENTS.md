@@ -41,6 +41,10 @@ uv run python tests/test_ats_pdf.py           # ATS checker on rendered PDFs (Qt
 uv run python tests/test_pdf_reader.py        # pdf/read.py: Typst output, operators, damaged input
 uv run python tests/test_ats_corpus.py        # crafted bad templates, all tiers: recall + precision (--table)
 uv run python tests/test_template_editor.py   # template editor (offscreen)
+uv run python tests/test_anonymize.py           # online checks: anonymizer, free-text PII, outgoing copy
+uv run python tests/test_ats_online.py       # online checks: config, strategies, leak scan, transport (loopback)
+uv run python tests/test_ats_online_ui.py    # online checks: editor button, review / send gate, settings
+uv run python tests/test_test_sandbox.py     # tools/test_sandbox.py: copy, isolation, real files untouched
 ```
 
 ### Adding Tests (Recommended)
@@ -234,14 +238,32 @@ resumegen/
 │   ├── cancel.py        # cancel_when(stale) / checkpoint(): stops the deep tier on an edit
 │   └── rules/           # RULES registry: parse, template, content (fast); structure,
 │                        #   geometry, simulated (settled); deep; _pdf (PdfDoc helpers)
+├── ats_online/          # online ATS checks (see "Online ATS checks"); Qt-free
+│   ├── anonymize.py        # AnonymizeContext, anonymize(main) -> Anonymized; dates, emails, phones, URLs
+│   ├── pii.py, vocab.py # personal values in free text; known words / platform hosts
+│   ├── outgoing.py      # Outgoing: the anonymized copy the user reviews and edits
+│   ├── leak.py          # leak scan: original values in the PDF, its text, the requests
+│   ├── strategies/      # STRATEGIES: _base (HttpRequest, Payload, ...), builtin
+│   │                    #   (Affinda as a "Check online…" provider); no custom providers
+│   ├── standins.py      # stand-in names, places, sample company words; kept words
+│   ├── deanonymize.py   # provider issues -> Findings on the real resume
+│   ├── compare.py       # what a provider's parser read vs what was sent -> issues + Rows
+│   ├── config.py        # OnlineConfig: ~/.resumegen_ats_online.json (never synced)
+│   ├── accounts.py      # built-in providers (Affinda, Eden AI): account fields, validation
+│   ├── providers/       # requests (steps) and response readers (read -> ParsedResume)
+│   ├── run.py           # prepare / build_payload / build_requests / check_provider
+│   └── transport.py     # the ONLY network module of this feature (urllib, one call)
 ├── ui/
 │   ├── ui.py           # Main window, navigation
 │   ├── widgets.py      # Reusable UI components
 │   ├── render_loop.py  # RenderLoop: latest-wins preview render, then the ATS check
 │   ├── editor_frame.py # header + ATS bar + findings panel + editor | preview (both editors)
-│   ├── ats/            # AtsBar (verdict line), AtsPanel (findings, Show)
+│   ├── ats/            # AtsBar (verdict line), AtsPanel (findings, Show),
+│   │                   #   online_dialog (Choose / Review / Results), online_settings
+│   │                   #   (master switch, provider accounts, Anonymizer field rules)
 │   ├── template_editor/ # TemplateEditor: Layout / Source tabs, model (Qt-free)
 │   ├── views/          # View widgets for each section
+│   │   ├── settings.py   # tabs: Templates, Generator, Sync, Online checker, About
 │   │   ├── contact.py
 │   │   ├── experience.py
 │   │   ├── education.py
@@ -263,6 +285,12 @@ resumegen/
 │   ├── read.py         # pure-Python PDF reader for the checker: runs, fonts, links, tags
 │   ├── raster.py       # ATS deep tier: page ink not explained by text/shapes (QtPdf)
 │   └── display.py      # PDF preview
+├── tools/
+│   ├── perf_fixtures.py, bench_preview.py
+│   ├── fake_ats_server.py # loopback-only fake provider (tests only)
+│   ├── test_sandbox.py  # manual testing on a COPY of the DB in a separate HOME (sync off);
+│   │                    #   docs/manual-checklist-online-ats.md
+│   └── online_trial.py  # sends the SYNTHETIC sample to Affinda / Eden AI (docs/ats-online-trial.md)
 ├── templates/
 │   ├── templates.py    # format_date()
 │   ├── files.py        # template files: validate, offline guard, on-disk cache
@@ -473,19 +501,138 @@ show a verdict bar (pass / warn / fail) and, under Details, the findings with
      rightly fires on an existing case.
   5. If its `Location` is new, make Show handle it
      (`StepPreview.show_location`, `TemplateEditor.show_location`).
-- **Offline rule**: `ats/`, `pdf/extract.py`, `pdf/read.py`, `pdf/raster.py`,
-  `templates/files.py`, `resume/sample.py`, `resume/fixtures.py` and the UI modules (`ui/ats`, `ui/render_loop.py`,
-  `ui/editor_frame.py`, `ui/template_editor`) import no network module; an AST
-  scan in `tests/test_ats.py` enforces it, and the checker tests run with
-  sockets patched to raise.
-- **Future online checks** (planned in `docs/plans/ats-online.md`, nothing
-  built): online providers will be opt-in, off by default, configured per
-  machine (like `~/.resume_orchestrator_sync.json`), never in `app_settings`
-  (synced). They get only a locally garbled input (PII replaced by consistent
-  same-shape placeholders, dates shifted as a whole; the reverse map stays
-  local), reviewed by the user before one request per provider.
-  `Report.to_json()` and `Finding` must stay stable, serializable dataclasses;
-  `ats/truth.py` / `ats/parsed.py` are shared with that plan.
+- **Offline rule**: `ats/`, `ats_online/` (except `transport.py`),
+  `pdf/extract.py`, `pdf/read.py`, `pdf/raster.py`, `templates/files.py`,
+  `resume/sample.py`, `resume/fixtures.py` and the UI modules (`ui/ats`,
+  `ui/render_loop.py`, `ui/editor_frame.py`, `ui/template_editor`) import no
+  network module; an AST scan in `tests/test_ats.py` enforces it, and the
+  checker tests run with sockets patched to raise.
+- **Online checks** build on this (next section): `Report.to_json()` and
+  `Finding` must stay stable, serializable dataclasses; `ats/truth.py` /
+  `ats/parsed.py` are shared with them.
+
+### Online ATS checks
+
+Optional, **off by default**, configured per machine in
+`~/.resumegen_ats_online.json` (`ats_online/config.py`), **never** in
+`app_settings` (synced). Plan and rationale: `docs/plans/ats-online.md`.
+Providers are built in only, one implementation each (no user-defined
+endpoints: the declarative `generic_json` strategy was removed on purpose).
+
+- **Network**: the only traffic is one HTTPS request per selected provider,
+  sent after the user pressed Send on the review page and confirmed the
+  hosts. `ats_online/transport.py` is the only module of the feature that
+  imports a network module, and it is imported only inside
+  `ui/ats/online_dialog.py:network_send` (at Send). It allows one call
+  (`CallBudget`), follows no redirect, keeps no cookies, needs `https://`
+  (plain `http://` only for localhost / 127.0.0.1 / ::1), caps the response at
+  2 MiB, sends `User-Agent: ResumeGen`. No "test connection", no retries.
+  `tests/test_ats_online.py` scans the repo: only `sync/client.py`,
+  `ats_online/transport.py` and `tools/fake_ats_server.py` may import
+  network modules (`tools/online_trial.py` sends through `transport`).
+  Tests reach loopback servers only. **Any new call needs the user's
+  approval.**
+- **Flow** (`ui/ats/online_dialog.py`): Choose (providers) → Review → Results.
+  Review anonymizes a deep copy of `main` (`run.prepare`), renders it with the
+  resume's own template (`RenderLoop(check=False)`), extracts its text, builds
+  each provider's frozen `HttpRequest` and runs the leak scan on a worker.
+  Send is enabled only when (`send_problems()`): the render and requests are
+  for the current outgoing state, every request was built, every leak hit is
+  fixed or acknowledged, and "I reviewed what will be sent" is ticked. Any
+  edit clears the tick and the acknowledgements. The request objects shown
+  are the objects sent. The resume document is never written; results live
+  in the `StepPreview` only (button "Online: N issues", "(older version)"
+  after an edit).
+- **Anonymizing** (`ats_online/anonymize.py`, `pii.py`, `standins.py`): every
+  word keeps its length. Names, locations, employers and schools get
+  **stand-in words** (`standins.POOLS`: first / last names, cities, countries,
+  country codes, sample company words such as "Globex"; the same length, the
+  closest in width of a few, two joined when none is free): "Alex Example,
+  Lisbon, PT" → "Emil Mendoza, Dallas, BR". Names: particles ("de la",
+  "van der", "bin": `NAME_PARTICLES`) kept, hyphenated parts one name, the
+  first half first names. Places, per part between commas: a city, a country
+  or a code; multi-word ones from `PHRASES` ("New York" → "San Jose"), else
+  word by word; a country word stays a country ("Mexico City, Mexico" →
+  "Uganda City, Uganda"); local names and accent-free spellings of an
+  original are never its stand-in ("Brasil" never → "Brazil", `ALIASES`).
+  Names are done first, then places, then organizations, so a word gets its
+  stand-in from the first list that meets it ("Leuven" a city, also in "KU
+  Leuven"). "Remote" and the like (`PLACE_KEEP`), "Greater" / "Area" /
+  "City" (`PLACE_GENERIC`) and generic organization words ("University",
+  "Instituto", "of", "Labs", "Corp", "SE": `ORG_KEEP`) are kept when the value
+  has another word. Everything
+  else personal, and any word a list can't serve (non-Latin script, digits,
+  short all-caps acronyms), has every letter / digit replaced by one of the
+  same case and width class (ASCII: i/j, f/l/r/t, m/w, the rest; other
+  scripts: letters of the document's own script). Replacements are
+  consistent and injective per check (a word keeps its first stand-in
+  everywhere), never equal to an original, another original or a common
+  word; `AnonymizeError` (fail closed) when impossible. `FIELD_RULES` lists
+  every field's default rule (`RULES`: kept for job title, degree, field,
+  skills, dates); the user can change each one in Settings → Online checker
+  → Anonymizer (`OnlineConfig.field_rules`, only the changes, merged by
+  `anonymize.field_rules`; a new field needs an entry there to appear);
+  **an unlisted field is anonymized**. Every rule works on every field
+  (`test_anonymize.py::test_every_rule_on_every_field`). Dates are
+  sent as typed by default. Emails keep the shape and a real TLD; phones keep `+`, the
+  country code and separators; URLs keep the scheme, `www.` and public
+  platform hosts (`vocab.PLATFORM_HOSTS`). In free text, the resume's own
+  personal values (with their field's stand-ins) and patterns (email, URL,
+  domain, phone, handle) are replaced, and other capitalized words are
+  *suggested* (amber, "Anonymize") but sent as typed. On the review page
+  the user can also select words in any field ("Anonymize selection" or
+  the right-click menu; `outgoing.whole_words` widens a partial selection):
+  `Outgoing.anonymize_word` replaces them everywhere by the letter rule and
+  the leak scan then looks for them. uids / origin_ids stay
+  local; providers get the whitelisted view (`run.VIEW_WHITELIST`), never
+  `style`.
+- **Leak scan** (`ats_online/leak.py`): every original value (3+ chars), name
+  token, email part, host / handle, the phone's digits and every word anonymized
+  by hand, searched (normalized, word boundaries) in each request's URL
+  (also percent-decoded), non-secret headers and body, the PDF's extracted
+  text and its raw bytes (streams inflated except fonts / images, strings
+  decoded; Latin-1, UTF-8, UTF-16BE). An unreadable stream is a hit.
+- **Results** (`ats_online/deanonymize.py`): spelling / unknown-name issues about
+  anonymized words (and kept generic ones) only are dropped; anonymized tokens
+  and TLDs are mapped back; `Finding.rule_id` is `online:<provider>:<code>`, scope
+  `content`; Show uses `StepPreview.show_location`.
+- **Built-in providers** (`ats_online/accounts.py`, `ats_online/providers/`):
+  Affinda's Resume Parser, one call (`POST
+  https://resume-parser.<region>/v1/resumes/parse`, only the PDF; region +
+  API key, nothing to set up in Affinda's app; its v3 Documents API with
+  workspaces was dropped on purpose), and Eden AI (upload → `universal-ai`
+  `ocr/resume_parser/<parser>` → delete, all to api.edenai.run). Account
+  settings (API key, region, parser) are on Settings →
+  Online checker and live only in `~/.resumegen_ats_online.json`
+  (`OnlineConfig.accounts`, 0600): never in the database, never sent except
+  to that provider's host. A ready Affinda account is a "Check online…"
+  provider (`OnlineConfig.builtin_providers`, strategy
+  `strategies/builtin.py`). The Resume Parser answers on all three regions'
+  hosts (checked without a key, 2026-12-08); only EU has parsed a resume.
+  Eden AI (three calls) is used only by `tools/online_trial.py`,
+  which sends the synthetic sample only, after the user types `send`.
+  Instructions: `docs/ats-online-trial.md`.
+- **Comparing a parser's reading** (`ats_online/compare.py`): the provider's
+  JSON → `ats/parsed.py` `ParsedResume` (`providers/<id>.py:read`) →
+  `compare_read(parsed, payload.truth, name)`: jobs lined up by
+  title / employer / start (`match_jobs`), values normalized, dates at the
+  precision both sides have, skills matched on the parser's text and its
+  taxonomy name (parenthesis, plural s and longer names ignored). It reuses
+  `ats.parsed.compare` (with a `Voice`: "Affinda read …" instead of "A basic
+  ATS would read …") and adds an employer / title read with extra text
+  (`EXTRA`) and unread links. `run.check_provider` returns `Checked(report,
+  rows)`; both are mapped back (`deanonymize_text`) before they reach the UI,
+  where `ReadTable` shows the rows (✓ / ≈ / ✗, double-click = Show) above the
+  findings.
+- **Adding a provider**: its account fields in `accounts.py`, its requests and
+  response reader (`read(body) -> ParsedResume`) in `providers/<id>.py`, a
+  strategy in `strategies/builtin.py` implementing `Strategy` (`sends`,
+  `validate_options`, `build_request`, `parse_response`, and `compare` for the
+  field table; no I/O) registered in `STRATEGIES`, and its ready account
+  turned into a `Provider` in `OnlineConfig.builtin_providers`. The provider
+  must answer the upload in the same response (one call) until multi-call
+  sends are approved. Tests with hand-written responses in
+  `tests/test_ats_online.py` (`tools/fake_ats_server.py` for loopback).
 
 ---
 

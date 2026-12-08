@@ -240,7 +240,7 @@ From the `Run`s (no QtPdf geometry: too slow per render, see Context).
 | `header-footer` | warn | Contact details (name, email, phone) drawn only in the top or bottom band of a page (above the first or below the last body run, within the template's margin, or inside `/Artifact` marked content with `/Type /Pagination`). Many ATS drop page headers and footers. |
 | `outside-page` | warn | Non-artifact text fully or partly outside the page's MediaBox. |
 | `columns` | warn | Body text (non-artifact, size ≥ 6 pt) laid out in two or more columns: runs on the same baseline band whose x-ranges are separated by a wide gap, over more than a third of a page's lines, where the left and right pieces belong to **different** sections (by the probe or by the expected strings). A date pushed to the right of a job title is one section, so it is not a column. Position-sorting ATS interleave columns. |
-| `rotated-text` | warn | Non-artifact runs drawn at an angle other than 0°. Many ATS drop or garble rotated text. |
+| `rotated-text` | warn | Non-artifact runs drawn at an angle other than 0°. Many ATS drop or anonymize rotated text. |
 | `tiny-text` | warn | Non-artifact text under 6 pt effective size (the `font-size` rule checks only the style's nominal size; a custom template can shrink pieces). |
 | `overlap` | warn | Two non-artifact runs whose boxes overlap by more than half the smaller one (text drawn over text). |
 

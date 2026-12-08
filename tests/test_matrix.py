@@ -3020,6 +3020,245 @@ def _():
     check(doc["main"]["style"]["template_name"] == LONG, "name truncated")
 
 
+# ── online ATS checks (docs/plans/ats-online.md), Qt-free parts ──────────
+
+def _online_main(**contact) -> dict:
+    main = sample_main()
+    rd.find_section(main, "contact")["data"].update(contact)
+    return main
+
+
+@case("ats_online.anonymize", "happy", "sample: personal values replaced, job titles kept")
+def _():
+    import random
+    from ats_online.anonymize import anonymize
+    g = anonymize(sample_main(), rng=random.Random(1))
+    out = json.dumps(g.main)
+    assert "Alex" not in out and "alex@example.com" not in out and "Senior Software" in out
+
+
+@case("ats_online.anonymize", "zero", "no sections, empty strings, empty keyword library")
+def _():
+    from ats_online.anonymize import anonymize
+    assert anonymize({"sections": []}).main == {"sections": []}
+    g = anonymize(_online_main(name="", email="", phone="", location=""), keyword_library=[])
+    assert rd.find_section(g.main, "contact")["data"]["name"] == ""
+
+
+@case("ats_online.anonymize", "null", "None sections / items / fields (damaged document)")
+def _():
+    from ats_online.anonymize import anonymize
+    anonymize({"sections": None})
+    main = _online_main(name=None, email=None, websites=None)
+    rd.find_section(main, "experience")["items"] = None
+    rd.find_section(main, "summary")["data"] = None
+    g = anonymize(main)
+    assert rd.find_section(g.main, "contact")["data"]["name"] is None
+
+
+@case("ats_online.anonymize", "min", "1-char values, a 1-char email and phone")
+def _():
+    from ats_online.anonymize import anonymize
+    g = anonymize(_online_main(name="A", email="a@b.c", phone="1", location="X"))
+    assert len(rd.find_section(g.main, "contact")["data"]["email"]) == 5
+
+
+@case("ats_online.anonymize", "max", "100k-char bullet, 1000 bullets: under the render budget")
+def _():
+    from ats_online.anonymize import anonymize
+    main = sample_main()
+    item = rd.find_section(main, "experience")["items"][0]
+    item["bullets"] = [{"uid": str(i), "origin_id": None, "text": f"Shipped thing {i} at "
+                        f"Example Corp in 2019."} for i in range(1000)]
+    item["bullets"][0]["text"] = "Word Example Corp 2020 " * 4400
+    g = timed(lambda: anonymize(main))
+    assert "Example Corp" not in json.dumps(g.main)
+
+
+def _needles():
+    import random
+    from ats_online import leak
+    from ats_online.anonymize import anonymize
+    g = anonymize(sample_main(), rng=random.Random(2))
+    return leak, g, leak.needles(g)
+
+
+@case("ats_online.leak.scan", "happy", "anonymized sample PDF clean; the real name is found")
+def _():
+    leak, g, found = _needles()  # noqa: F841
+    pdf = render_full(json.dumps(g.main)).pdf
+    assert leak.scan(found, pdf=pdf, text="") == []
+    assert leak.scan(found, pdf=pdf, text="by Alex Example")
+
+
+@case("ats_online.leak.scan", "zero", "no needles, empty PDF and text: no hits")
+def _():
+    from ats_online import leak
+    assert leak.scan([], pdf=b"", text="") == []
+
+
+na("ats_online.leak.scan", "null", "code-only input: the dialog passes bytes and str")
+
+
+@case("ats_online.leak.scan", "min", "a needle under 3 chars is not searched; 1-byte PDF")
+def _():
+    from ats_online import leak
+    from ats_online.anonymize import anonymize
+    g = anonymize(_online_main(name="Al Bo"))
+    found = leak.needles(g)
+    assert not any(n.text in ("Al", "Bo") for n in found)
+    assert leak.scan(found, pdf=b"%", text="Al and Bo") == []
+    assert leak.scan(found, pdf=b"%", text="Al Bo"), "the full name is 5 chars: searched"
+
+
+@case("ats_online.leak.scan", "max", "2 MB text and a 5 MB PDF-like blob: under the budget")
+def _():
+    leak, _g, found = _needles()
+    timed(lambda: leak.scan(found, pdf=b"stream\n" + b"\x00A" * 2_500_000 + b"endstream",
+                            text="lorem ipsum " * 170_000))
+
+
+def _cfg_path() -> Path:
+    return Path(tempfile.mkdtemp(prefix="resumegen-online-cfg-")) / "online.json"
+
+
+_AFFINDA_ACCOUNT = {"enabled": True, "region": "api.eu1.affinda.com",
+                    "api_key": "aff-secret-0123456789"}
+
+
+@case("ats_online.OnlineConfig.load", "happy", "save then load gives the same settings")
+def _():
+    from ats_online.config import OnlineConfig
+    path = _cfg_path()
+    cfg = OnlineConfig(True, ["affinda"], {"affinda": dict(_AFFINDA_ACCOUNT)})
+    cfg.save(path)
+    assert OnlineConfig.load(path) == cfg and cfg.is_active()
+
+
+@case("ats_online.OnlineConfig.load", "zero", "missing and empty files: defaults, not written")
+def _():
+    from ats_online.config import OnlineConfig
+    path = _cfg_path()
+    assert OnlineConfig.load(path) == OnlineConfig() and not path.exists()
+    path.write_text("")
+    assert OnlineConfig.load(path) == OnlineConfig()
+
+
+@case("ats_online.OnlineConfig.load", "null", "JSON nulls everywhere: defaults")
+def _():
+    from ats_online.config import OnlineConfig
+    path = _cfg_path()
+    path.write_text('{"enabled": null, "accounts": {"affinda": null, "edenai": {"api_key": null}}, '
+                    '"providers": [null], "last_selection": null}')
+    cfg = OnlineConfig.load(path)
+    assert not cfg.enabled and cfg.enabled_providers() == [] and cfg.last_selection == []
+
+
+@case("ats_online.OnlineConfig.load", "min", "a 1-char API key")
+def _():
+    from ats_online.config import OnlineConfig
+    path = _cfg_path()
+    OnlineConfig(True, [], {"affinda": dict(_AFFINDA_ACCOUNT, api_key="k")}).save(path)
+    assert OnlineConfig.load(path).provider("affinda").api_key == "k"
+
+
+@case("ats_online.OnlineConfig.load", "max", "1000 old custom providers, 100k-char key: fast")
+def _():
+    from ats_online.config import OnlineConfig
+    path = _cfg_path()
+    old = [{"id": f"p{i}", "name": f"P{i}", "url": "https://ats.invalid/"} for i in range(1000)]
+    path.write_text(json.dumps({"enabled": True, "providers": old, "accounts": {
+        "affinda": dict(_AFFINDA_ACCOUNT, api_key="k" * 100_000)}}))
+    cfg = timed(lambda: OnlineConfig.load(path), 5.0)
+    assert [p.id for p in cfg.enabled_providers()] == ["affinda"]
+
+
+def _affinda_body(**data) -> dict:
+    return {"data": data}
+
+
+@case("ats_online.affinda.read", "happy", "the sample as Affinda reads it")
+def _():
+    from ats.truth import truth_from
+    from ats_online.providers import affinda
+    from tools.fake_ats_server import affinda_parser_body
+    main = sample_main()
+    parsed = affinda.read(affinda_parser_body(truth_from(view_model(main), main)))
+    assert parsed.name == "Alex Example" and len(parsed.jobs) == 2 and parsed.skills
+
+
+@case("ats_online.affinda.read", "zero", "no data, empty data: ValueError (no finding)")
+def _():
+    from ats_online.providers import affinda
+    for body in ({}, {"data": {}}, [], ""):
+        rejects(lambda b=body: affinda.read(b), (ValueError,))
+
+
+@case("ats_online.affinda.read", "null", "JSON null fields: read as missing")
+def _():
+    from ats_online.providers import affinda
+    parsed = affinda.read(_affinda_body(name=None, emails=None, phoneNumbers=None,
+                                        workExperience=None, skills=None, education=None,
+                                        person=None, contact=None, x=1))
+    assert parsed.name is None and parsed.jobs == () and parsed.skills == ()
+
+
+@case("ats_online.affinda.read", "min", "one job with only a title, one 1-char skill")
+def _():
+    from ats_online.providers import affinda
+    parsed = affinda.read(_affinda_body(workExperience=[{"jobTitle": "X"}],
+                                        skills=[{"name": "C"}]))
+    assert parsed.jobs[0].title == "X" and parsed.jobs[0].start is None
+    assert parsed.skills == ("C",)
+
+
+@case("ats_online.affinda.read", "max", "10k jobs, 10k skills, 100k-char texts: under 5 s")
+def _():
+    from ats_online.providers import affinda
+    jobs = [{"jobTitle": "T" * 100_000, "organization": "O", "dateRange": {
+        "start": {"date": "2020-01-01", "precision": "month"}}}] * 10_000
+    body = _affinda_body(workExperience=jobs, skills=[{"name": f"S{i}"} for i in range(10_000)])
+    parsed = timed(lambda: affinda.read(body), 5.0)
+    assert len(parsed.jobs) == 10_000 and len(parsed.skills) == 10_000
+
+
+@case("ats_online.deanonymize_text", "happy", "stand-in name mapped back, date as sent")
+def _():
+    import random
+    from ats_online.deanonymize import deanonymize_text
+    from ats_online.anonymize import anonymize
+    g = anonymize(sample_main(), rng=random.Random(3))
+    name = rd.find_section(g.main, "contact")["data"]["name"]
+    start = rd.find_section(g.main, "experience")["items"][0]["start_date"][:7]
+    assert deanonymize_text(f"{name} since {start}", g) == "Alex Example since 2022-03"
+
+
+@case("ats_online.deanonymize_text", "zero", "empty text")
+def _():
+    from ats_online.deanonymize import deanonymize_text
+    from ats_online.anonymize import anonymize
+    assert deanonymize_text("", anonymize({"sections": []})) == ""
+
+
+na("ats_online.deanonymize_text", "null", "code-only input: provider text is made a str")
+
+
+@case("ats_online.deanonymize_text", "min", "1-char text and a lone year")
+def _():
+    from ats_online.deanonymize import deanonymize_text
+    from ats_online.anonymize import anonymize
+    g = anonymize(sample_main())
+    assert deanonymize_text("a", g) == "a" and deanonymize_text("2001", g) == "2001"
+
+
+@case("ats_online.deanonymize_text", "max", "100k-char text: under the budget")
+def _():
+    from ats_online.deanonymize import deanonymize_text
+    from ats_online.anonymize import anonymize
+    g = anonymize(sample_main())
+    assert len(timed(lambda: deanonymize_text("Word 2019, " * 9100, g), 5.0)) > 90_000
+
+
 # ── runner ───────────────────────────────────────────────────────────────
 
 

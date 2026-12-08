@@ -49,7 +49,7 @@ So the checker fits in every render. Today's keypress → painted p95 is 12.7 / 
   2. **Match rate**: how well the resume's keywords cover one job posting. That is relevance ranking, which recruiters use to search and rank candidates. It needs the posting text, it is a score rather than a pass/fail, and it differs for every job.
 
   Match rate is a separate later feature ("Job match"). It can reuse this plan's bar, panel and rule registry. It also needs a Job description field in wizard step 1: `job_application.job_posting_description` exists, but no UI sets it.
-- **A later version adds online checks** that only ever receive a **garbled** resume. Not built now. §4.3 fixes the constraints the design must keep.
+- **A later version adds online checks** that only ever receive a **anonymized** resume. Not built now. §4.3 fixes the constraints the design must keep.
 
 **Decisions made in this plan** (change them here if needed):
 - **Pass** means no `fail` finding. A `warn` finding shows amber but does not fail.
@@ -302,7 +302,7 @@ typst-py **downloads** `@preview/...` packages from the internet on import. A te
 Write these into the `ats/__init__.py` docstring and `AGENTS.md`:
 - Rules see only `CheckInput`, never the DB or the file system. Keep it that way.
 - Online providers will be **opt-in, off by default**, configured **per machine** (like `sync/config.py`'s `~/.resume_orchestrator_sync.json`), **never** in `app_settings`, which is synced.
-- An online provider will receive only a `GarbledInput`, produced locally by a garbler:
+- An online provider will receive only a `AnonymizedInput`, produced locally by an anonymizer:
   - It replaces PII (name, email, phone, URLs, organization / school / project names, location) with consistent placeholders, keeping structure, dates and lengths.
   - It keeps the reverse map **locally**, so remote `Finding.location`s and texts map back.
 - `Report.to_json()` and `Finding` must stay stable, serializable dataclasses, so remote results can be expressed as `Finding`s.
@@ -655,7 +655,7 @@ QT_QPA_PLATFORM=offscreen uv run python tools/bench_preview.py --typing --interv
 
 ## 11. Out of scope / later
 - **Job match** (keyword coverage against the job posting) as its own feature. It needs a Job description field in step 1, and it reuses `AtsBar` / `AtsPanel` and the rule registry (see Context).
-- **Online checks** behind the garbler (§4.3).
+- **Online checks** behind the anonymizer (§4.3).
 - **A geometry-based reading-order check** (`getSelectionAtIndex` bounds). It would catch parsers that sort by position rather than by content stream.
 - **Text in page header/footer detection.** Many ATSs skip header and footer areas.
 - **Education dates in the view model and template.** `education.to_view` has no dates today. Adding them changes the parity goldens.

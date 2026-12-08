@@ -43,3 +43,6 @@ server/target/
 # OS
 .DS_Store
 Thumbs.db
+
+# tools/online_trial.py output (synthetic sample + provider responses)
+online-trial-*/

@@ -25,6 +25,30 @@ SKILLS_RECALL = 0.8  # fewer skills read as separate items than this is reported
 
 
 @dataclass(frozen=True)
+class Voice:
+    """Who read the resume, for messages: the simulated parser speaks in the
+    conditional ("A basic ATS would read ..."), a real provider in the past
+    ("Affinda read ...")."""
+
+    subject: str = "A basic ATS"
+    conditional: bool = True
+
+    def _who(self, start: bool) -> str:
+        if start or not self.subject.startswith("A "):
+            return self.subject
+        return self.subject[0].lower() + self.subject[1:]
+
+    def did(self, base: str, past: str, start: bool = True) -> str:
+        return f"{self._who(start)} {'would ' + base if self.conditional else past}"
+
+    def did_not(self, base: str, start: bool = True) -> str:
+        return f"{self._who(start)} {'would' if self.conditional else 'did'} not {base}"
+
+
+BASIC = Voice()
+
+
+@dataclass(frozen=True)
 class ParsedJob:
     title: str | None
     org: str | None
@@ -91,23 +115,23 @@ _CONTACT_HINT = (
 )
 
 
-def _contact(parsed: ParsedResume, truth: Truth) -> list[Issue]:
+def _contact(parsed: ParsedResume, truth: Truth, v: Voice) -> list[Issue]:
     issues = []
     if truth.name and not contains(parsed.name, truth.name.text):
         read = f"'{quote(parsed.name)}'" if parsed.name else "nothing"
         issues.append(Issue("Name read wrongly",
-                            f"A basic ATS would read the name as {read}, not "
+                            f"{v.did('read', 'read')} the name as {read}, not "
                             f"'{quote(truth.name.text)}'.", _CONTACT_HINT,
                             truth.name.location))
     if truth.email and _norm(parsed.email) != _norm(truth.email.text):
         issues.append(Issue("Email not read",
-                            f"A basic ATS would not find the email "
+                            f"{v.did_not('find')} the email "
                             f"'{quote(truth.email.text)}'.", _CONTACT_HINT,
                             truth.email.location))
     if truth.phone and _digits(truth.phone.text) and \
             _digits(parsed.phone) != _digits(truth.phone.text):
         issues.append(Issue("Phone not read",
-                            f"A basic ATS would not find the phone number "
+                            f"{v.did_not('find')} the phone number "
                             f"'{quote(truth.phone.text)}'.", _CONTACT_HINT,
                             truth.phone.location))
     return issues
@@ -154,26 +178,30 @@ def _match(truth_jobs: list[JobTruth], parsed: tuple[ParsedJob, ...]
     return out
 
 
+match_jobs = _match  # public: ats_online/compare.py lines jobs up the same way
+
+
 def _job_name(job: JobTruth) -> str:
     title = job.title.text if job.title else ""
     org = job.org.text if job.org else ""
     return quote(" at ".join(p for p in (title, org) if p) or "a job")
 
 
-def _job_fields(job: JobTruth, read: ParsedJob) -> list[Issue]:
+def _job_fields(job: JobTruth, read: ParsedJob, v: Voice) -> list[Issue]:
     issues = []
     name = _job_name(job)
     loc = Location("experience", job.uid)
     if job.title and not contains(read.title, job.title.text):
         got = f"'{quote(read.title)}'" if read.title else "nothing"
         issues.append(Issue("Job title read wrongly",
-                            f"{name}: a basic ATS would read the title as {got}.",
+                            f"{name}: {v.did('read', 'read', False)} the title as {got}.",
                             _JOBS_HINT, job.title.location))
     if job.org and not contains(read.org, job.org.text) and \
             not contains(read.title, job.org.text):
         got = f"'{quote(read.org)}'" if read.org else "nothing"
         issues.append(Issue("Employer read wrongly",
-                            f"{name}: a basic ATS would read the employer as {got}.",
+                            f"{name}: {v.did('read', 'read', False)} the employer as "
+                            f"{got}.",
                             _JOBS_HINT, job.org.location))
     if job.start_ym and not same_date(read.start, job.start_ym):
         issues.append(Issue("Start date not recognised",
@@ -182,7 +210,7 @@ def _job_fields(job: JobTruth, read: ParsedJob) -> list[Issue]:
                             Location("experience", job.uid, "start_date")))
     elif job.ongoing and not read.ongoing:
         issues.append(Issue("Current job not recognised",
-                            f"{name}: a basic ATS would not see that the job is "
+                            f"{name}: {v.did_not('see', False)} that the job is "
                             "current.", _DATE_HINT, loc))
     elif job.end_ym and not read.ongoing and not same_date(read.end, job.end_ym):
         issues.append(Issue("End date not recognised",
@@ -192,7 +220,7 @@ def _job_fields(job: JobTruth, read: ParsedJob) -> list[Issue]:
     return issues
 
 
-def _jobs(parsed: ParsedResume, truth: Truth) -> list[Issue]:
+def _jobs(parsed: ParsedResume, truth: Truth, v: Voice) -> list[Issue]:
     dated = [j for j in truth.jobs if j.start and j.start_ym]
     if not dated or len(dated) != len(truth.jobs):
         return []  # undated jobs: job-fields reports them; no split to compare
@@ -200,7 +228,7 @@ def _jobs(parsed: ParsedResume, truth: Truth) -> list[Issue]:
     if len(parsed.jobs) != len(dated):
         issues.append(Issue(
             "Jobs split wrongly",
-            f"A basic ATS would find {len(parsed.jobs)} job"
+            f"{v.did('find', 'found')} {len(parsed.jobs)} job"
             f"{'s' if len(parsed.jobs) != 1 else ''}; the resume lists {len(dated)}.",
             _JOBS_HINT, Location("experience")))
     for job, read in _match(dated, parsed.jobs):
@@ -209,7 +237,7 @@ def _jobs(parsed: ParsedResume, truth: Truth) -> list[Issue]:
                                 f"{_job_name(job)} is not read as a separate job.",
                                 _JOBS_HINT, Location("experience", job.uid)))
         else:
-            issues += _job_fields(job, read)
+            issues += _job_fields(job, read, v)
     return issues
 
 
@@ -248,11 +276,11 @@ def _skills(parsed: ParsedResume, truth: Truth) -> list[Issue]:
         Location("keywords"))]
 
 
-def compare(parsed: ParsedResume, truth: Truth) -> Comparison:
+def compare(parsed: ParsedResume, truth: Truth, voice: Voice = BASIC) -> Comparison:
     """Where ``parsed`` differs from ``truth``, as issues with locations."""
     return Comparison(
-        contact=tuple(_contact(parsed, truth)),
-        jobs=tuple(_jobs(parsed, truth)),
+        contact=tuple(_contact(parsed, truth, voice)),
+        jobs=tuple(_jobs(parsed, truth, voice)),
         education=tuple(_education(parsed, truth)),
         skills=tuple(_skills(parsed, truth)),
     )

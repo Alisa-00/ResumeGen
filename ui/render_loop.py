@@ -147,10 +147,12 @@ class RenderLoop(QObject):
     refined = Signal(int, object)  # (token, ats.Report): the report plus a later tier's
     failed = Signal(int, str)  # (token, error text)
 
-    def __init__(self, get_main_json: Callable[[], str], scope: str = "all", parent=None):
+    def __init__(self, get_main_json: Callable[[], str], scope: str = "all", parent=None,
+                 check: bool = True):
         super().__init__(parent)
         self._get_main_json = get_main_json
         self.scope = scope
+        self._check = check  # False: preview only (the online check's outgoing copy)
         self._latest = _Latest()
         # Gone or quitting: in-flight checks see a newer change and stop (the
         # deep tier between two renders). The lambdas hold only the _Latest.
@@ -211,7 +213,7 @@ class RenderLoop(QObject):
         trace.mark("key", busy=self._render_in_flight)
         self._latest.change += 1
         self._dirty = True
-        self._check_pending = True
+        self._check_pending = self._check
         self._settle_timer.stop()
         self._current = None
         if not self._render_in_flight and not self._render_timer.isActive():
@@ -247,7 +249,7 @@ class RenderLoop(QObject):
         self._render_in_flight = False
         self._last_rendered = (rendered, token, change)
         self.rendered.emit(token, rendered)  # the preview loads the PDF here
-        if self._latest.change == change:  # no newer edit: check this state soon
+        if self._check and self._latest.change == change:  # no newer edit: check it soon
             self._pending_check = (rendered, token, change)
             self._check_timer.start()
         self._render_next_if_dirty()
@@ -267,7 +269,7 @@ class RenderLoop(QObject):
         self._render_in_flight = False
         if token >= self._report_token:
             self._report_token = token
-            self._check_pending = self._dirty or token != self._regen_token
+            self._check_pending = self._check and (self._dirty or token != self._regen_token)
         self.failed.emit(token, message)
         self._render_next_if_dirty()
 

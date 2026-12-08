@@ -406,3 +406,85 @@ QT_QPA_PLATFORM=offscreen uv run python tools/bench_preview.py --typing --interv
 
 #### Results
 - Not run yet.
+
+## 10. Online ATS checks (docs/plans/ats-online.md)
+
+### Automated
+
+```bash
+uv run python tests/test_anonymize.py           # anonymizer, free-text PII, outgoing copy
+uv run python tests/test_ats_online.py       # config, strategies, leak scan, transport (loopback only)
+uv run python tests/test_ats_online_ui.py    # editor button, review / send gate, settings (offscreen)
+uv run python tests/test_matrix.py --quiet   # ats_online.* rows
+uv run python tests/test_matrix_ui.py --quiet # "online check: review and send" rows
+```
+
+| Guarantee (plan §9) | Covered by |
+|---|---|
+| Only `sync/client.py` and `ats_online/transport.py` import network modules | `test_ats_online.py::test_only_the_allowed_modules_import_network_modules` (repo-wide AST scan; `tools/fake_ats_server.py` is test-only) |
+| `ats_online/` except `transport.py` is offline; transport loaded only at Send | `test_ats.py::test_no_network_imports` (`OFFLINE_PATHS`), `test_ats_online.py::test_transport_is_imported_by_the_dialog_only_at_send`, `test_ats_online_ui.py::test_nothing_sent_before_send_and_sent_equals_reviewed` (`sys.modules`) |
+| Off by default; no file written on load | `test_ats_online.py::test_config_defaults_and_never_written_on_load`, `test_ats_online_ui.py::test_button_hidden_by_default` |
+| One call per provider, no redirect, https only, size cap, timeout | `test_ats_online.py::test_transport_*` (127.0.0.1 server counting connections; non-loopback cases with sockets patched to raise) |
+| Nothing sent before confirmation; declined confirmation sends nothing | `test_ats_online_ui.py::test_nothing_sent_before_send_*`, `::test_declined_confirmation_sends_nothing` |
+| What is sent is what was shown | the same test (recorded objects are the reviewed ones), `test_ats_online.py::test_affinda_builtin_end_to_end_loopback`, `test_ats_online_ui.py::test_end_to_end_loopback` (server bytes == reviewed body) |
+| No original value in outgoing data | `test_ats_online.py::test_leak_scan_clean_on_real_resumes` (sample / typical / large, two seeds), `test_anonymize.py::test_typical_has_no_original_left` |
+| Leaks block Send until fixed or acknowledged; edits clear the tick | `test_ats_online_ui.py::test_unacknowledged_leak_blocks_send`, `::test_edit_clears_the_tick_and_rebuilds` |
+| The resume is never modified | `test_ats_online_ui.py` (`main` JSON equal before / after), `test_anonymize.py::test_anonymize_sample` |
+
+Full manual checklist, with a safe test sandbox (a copy of your database,
+sync off, real files never written): `docs/manual-checklist-online-ats.md`
+(`tools/test_sandbox.py`, tested by `tests/test_test_sandbox.py`).
+
+### Manual: `uv run python main.py`, on a COPY of a real database (NOT YET RUN)
+
+This sends the ANONYMIZED copy you review to Affinda (your account). There
+are no custom providers: the only way to check online is a built-in one.
+
+1. With online checks off, no "Check online…" button appears in the resume
+   editor, and `~/.resumegen_ats_online.json` does not exist.
+2. Settings → Online checker: enable, tick *Use Affinda*, region + API key,
+   Save. Reopen a resume: the button appears.
+3. Check online → Next: the review page shows a PDF that looks like the real
+   one (same sections, similar line breaks, same page count) with stand-in
+   names, places and employers; dates and skills as typed. Nothing has been
+   sent yet.
+4. Put a client's name in a bullet (before opening the check): it is amber
+   with a "Anonymize" button; press it. Select part of a two-word phrase in
+   another field: "Anonymize selection" (and the right-click entry) replace
+   the whole words in every field, same length and capitals. Type your own surname into a field on
+   the review page: the leak scan lists it in red and Send stays disabled
+   until you fix it or tick "Not private, send anyway".
+5. Tick "I reviewed what will be sent", press Send, confirm: one request to
+   `resume-parser.<region>.affinda.com`.
+6. Results: the table of what Affinda read next to your real values (✓ / ≈ /
+   ✗), then the findings; "Online: N issues" (or "passed") on the editor
+   button; after an edit it reads "(older version)". Double-click a row or
+   Show on a finding opens the field.
+   (Redirects, timeouts and the one-call limit are covered by the automated
+   transport tests on loopback.)
+
+### Settings tabs and provider accounts (manual, NOT YET RUN)
+
+1. Settings has the tabs Templates, Generator, Sync, Online checker, About.
+   Templates → "Edit templates…" opens the Templates page. Save on Templates
+   and on Generator both save the default template, date format, section
+   order and PDF download settings.
+2. Online checker: tick *Use Affinda* with no API key → Save refuses ("API
+   key is required"). Fill in region and key → saved. Reopen
+   Settings: the fields are filled in, and the status line shows only the
+   key's last 4 characters. `ls -l ~/.resumegen_ats_online.json` →
+   `-rw-------`. The database file does not contain the key
+   (`grep -c <key> <db>` → 0).
+3. Online checker → Anonymizer: set Contact · Location to "Send as typed",
+   Save, open "Check online…": the review shows your real location; the
+   config file has `"field_rules": {"contact": {"location": "keep"}}`.
+   "Restore defaults" + Save removes it.
+4. About shows the three storage locations (database: synced; the two JSON
+   files: this computer only).
+
+### Provider trial with the synthetic sample (docs/ats-online-trial.md)
+
+Automated: `tests/test_ats_online.py` (`test_online_trial_*`, loopback).
+Manual: with your own Eden AI (sandbox key first) and Affinda accounts, follow
+docs/ats-online-trial.md. It needs your approval for each provider (type
+`send`). Then share the `online-trial-*/` folder path.
