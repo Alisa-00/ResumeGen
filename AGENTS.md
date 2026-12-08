@@ -31,14 +31,20 @@ uv run python tests/test_sync.py              # sync (no PySide6 needed)
 uv run python tests/test_clone.py             # application cloning
 uv run python tests/test_resume_doc.py        # resume document: loader, reset, promote, refresh, 1.0 migration
 uv run python tests/test_resume_doc_parity.py # new + migrated docs render the pre-1.0 view models (tests/golden/)
-uv run python tests/test_pdf_correctness.py   # PDF output, incl. margins
+uv run python tests/test_pdf_correctness.py   # PDF output, incl. margins; default PDF byte-identical (tests/golden/)
 uv run python tests/test_preview_scheduling.py  # preview render/save scheduling
 uv run python tests/test_entry_points.py      # wizard: new / open / clone, item controls, refresh
 uv run python tests/test_matrix.py --quiet    # edge-value matrix: every call x happy/zero/null/min/max
 uv run python tests/test_matrix_ui.py --quiet # same for user actions (Qt, offscreen)
 uv run python tests/test_ats.py               # ATS rules, report, offline guard (no Qt)
 uv run python tests/test_ats_pdf.py           # ATS checker on rendered PDFs (QtPdf, offscreen)
+uv run python tests/test_pdf_reader.py        # pdf/read.py: Typst output, operators, damaged input
+uv run python tests/test_ats_corpus.py        # crafted bad templates, all tiers: recall + precision (--table)
 uv run python tests/test_template_editor.py   # template editor (offscreen)
+uv run python tests/test_anonymize.py           # online checks: anonymizer, free-text PII, outgoing copy
+uv run python tests/test_ats_online.py       # online checks: config, strategies, leak scan, transport (loopback)
+uv run python tests/test_ats_online_ui.py    # online checks: editor button, review / send gate, settings
+uv run python tests/test_test_sandbox.py     # tools/test_sandbox.py: copy, isolation, real files untouched
 ```
 
 ### Adding Tests (Recommended)
@@ -226,15 +232,39 @@ resumegen/
 │   ├── model.py         # Finding, Location, Report
 │   ├── facts.py         # PdfFacts, TypstFacts, CheckInput, normalize(), required_strings()
 │   ├── headings.py      # standard section heading synonyms
-│   └── rules/           # RULES registry: parse.py, template.py, content.py
+│   ├── truth.py         # Truth: what the resume says (name, jobs, dates, skills), from view + main
+│   ├── simparse.py      # a basic ATS parser simulated on the extracted text → ParsedResume
+│   ├── parsed.py        # ParsedResume, compare(parsed, truth) -> Comparison (field-level)
+│   ├── cancel.py        # cancel_when(stale) / checkpoint(): stops the deep tier on an edit
+│   └── rules/           # RULES registry: parse, template, content (fast); structure,
+│                        #   geometry, simulated (settled); deep; _pdf (PdfDoc helpers)
+├── ats_online/          # online ATS checks (see "Online ATS checks"); Qt-free
+│   ├── anonymize.py        # AnonymizeContext, anonymize(main) -> Anonymized; dates, emails, phones, URLs
+│   ├── pii.py, vocab.py # personal values in free text; known words / platform hosts
+│   ├── outgoing.py      # Outgoing: the anonymized copy the user reviews and edits
+│   ├── leak.py          # leak scan: original values in the PDF, its text, the requests
+│   ├── strategies/      # STRATEGIES: _base (HttpRequest, Payload, ...), builtin
+│   │                    #   (Affinda, Eden AI as "Check online…" providers); no custom ones
+│   ├── standins.py      # stand-in names, places, sample company words; kept words
+│   ├── deanonymize.py   # provider issues -> Findings on the real resume
+│   ├── compare.py       # what a provider's parser read vs what was sent -> issues + Rows
+│   ├── config.py        # OnlineConfig: ~/.resumegen_ats_online.json (never synced)
+│   ├── accounts.py      # built-in providers (Affinda, Eden AI): account fields, validation
+│   ├── providers/       # requests (steps) and response readers (read -> ParsedResume)
+│   ├── run.py           # prepare(_sample) / build_payload / build_requests / send_steps /
+│   │                    #   check_provider
+│   └── transport.py     # the ONLY network module of this feature (urllib, one call)
 ├── ui/
 │   ├── ui.py           # Main window, navigation
 │   ├── widgets.py      # Reusable UI components
 │   ├── render_loop.py  # RenderLoop: latest-wins preview render, then the ATS check
 │   ├── editor_frame.py # header + ATS bar + findings panel + editor | preview (both editors)
-│   ├── ats/            # AtsBar (verdict line), AtsPanel (findings, Show)
+│   ├── ats/            # AtsBar (verdict line), AtsPanel (findings, Show),
+│   │                   #   online_dialog (Choose / Review / Results), online_settings
+│   │                   #   (master switch, provider accounts, Anonymizer field rules)
 │   ├── template_editor/ # TemplateEditor: Layout / Source tabs, model (Qt-free)
 │   ├── views/          # View widgets for each section
+│   │   ├── settings.py   # tabs: Templates, Generator, Sync, Online checker, About
 │   │   ├── contact.py
 │   │   ├── experience.py
 │   │   ├── education.py
@@ -248,11 +278,20 @@ resumegen/
 │   ├── doc.py          # resume document: build, load, promote, refresh, use_template
 │   ├── render.py       # main → view model → PDF (worker thread, no DB); check_rendered()
 │   ├── sample.py       # synthetic "Alex Example" resume (template editor preview)
+│   ├── fixtures.py     # ATS deep tier: resume variants + metamorphic relations, rasters
 │   └── sections/       # section-kind registry, one Qt-free module per kind
 ├── pdf/
 │   ├── typst_engine.py # view model → PDF via Typst; style_view(), layout_view()
 │   ├── extract.py      # PDF → page text for the ATS checker (QtPdf, worker thread)
+│   ├── read.py         # pure-Python PDF reader for the checker: runs, fonts, links, tags
+│   ├── raster.py       # ATS deep tier: page ink not explained by text/shapes (QtPdf)
 │   └── display.py      # PDF preview
+├── tools/
+│   ├── perf_fixtures.py, bench_preview.py
+│   ├── fake_ats_server.py # loopback-only fake provider (tests only)
+│   ├── test_sandbox.py  # manual testing on a COPY of the DB in a separate HOME (sync off);
+│   │                    #   docs/manual-checklist-online-ats.md
+│   └── online_trial.py  # sends the SYNTHETIC sample to Affinda / Eden AI (docs/ats-online-trial.md)
 ├── templates/
 │   ├── templates.py    # format_date()
 │   ├── files.py        # template files: validate, offline guard, on-disk cache
@@ -338,8 +377,13 @@ page; 0 mm is supported.
 Layout options (`style.layout`) are read with `opt(key, default)`, so data
 without them still renders. **With default options the PDF must stay
 byte-identical** to before (apart from its timestamps / IDs): existing
-templates and documents rely on it. Run `tests/test_pdf_correctness.py` and
-`tests/test_ats_pdf.py` after changes.
+templates and documents rely on it. `tests/test_pdf_correctness.py` compares
+masked hashes of the sample and the perf fixtures with
+`tests/golden/default-pdf.json` (skipped under another typst version or font
+set); only after an intended change, regenerate it with `--update-golden`.
+Keep an `ats-mark(kind)` before each section (the ATS checker's section
+positions). Run `tests/test_pdf_correctness.py`, `tests/test_ats_pdf.py` and
+`tests/test_ats_corpus.py` after changes.
 
 ### Templates
 
@@ -386,39 +430,235 @@ After each preview render the PDF is checked locally (`ats/`): the editors
 show a verdict bar (pass / warn / fail) and, under Details, the findings with
 "How to fix" and Show.
 
-- **Flow** (`ui/render_loop.py`): render → preview → `CHECK_DELAY_MS` later, if
-  nothing changed meanwhile, a check task: `resume/render.py:check_rendered()`
-  = `pdf/extract.py:pdf_facts()` (QtPdf page text) + `ats.check()`. Reports for
-  stale states are never computed or are dropped. Download never consults it.
-- **Input**: `CheckInput(main, view, pdf, typst, scope, today)`. Rules see only
-  this, never the DB or the file system.
+- **Tiers** (`Rule.tier`, `ats.check(inp, tier)`; `ui/render_loop.py`):
+  - `fast`: render → preview → `CHECK_DELAY_MS` later, if nothing changed
+    meanwhile, a check task: `resume/render.py:check_rendered()` =
+    `pdf/extract.py:pdf_facts()` (QtPdf page text) + the fast rules. Emits
+    `checked`; the bar dims while it is owed.
+  - `settled`: `SETTLE_MS` after the fast report, if still nothing changed:
+    `pdf/read.py:read_pdf()` (positions, colours, fonts, links, tags) + the
+    structure, geometry and simulated-parser rules. Emits
+    `refined(token, fast.merge(settled))`; never dims the bar.
+  - `deep`: right after the settled report, if still nothing changed and the
+    resume has at most `DEEP_MAX_PAGES` (2) pages: `resume/fixtures.py:
+    deep_facts()` renders ~8 variants of the resume and rasters the pages
+    (`pdf/raster.py`), ~0.2 s. Emits `refined(token, fast + settled + deep)`.
+    An edit cancels it within ~5 ms: `ats/cancel.py` checkpoints (between
+    rules in `ats.check`, every 256 content operators in `pdf/read.py`, between
+    renders and every 16 raster rows) raise `Cancelled` inside
+    `cancel_when(stale)`; elsewhere they are no-ops. Longer resumes skip it:
+    its QtPdf calls hold the GIL and PDFium's lock (not cancellable), and on 4
+    pages the UI stalled ~30 ms. A new long-running step in the deep tier
+    needs checkpoints too (keep gaps < 5 ms).
+  Reports for stale states are never computed or are dropped. Download never
+  consults them. `check_rendered` caches the page text and the `PdfDoc` on the
+  `Rendered` (`Rendered.cache`), so later tiers don't extract again.
+- **Input**: `CheckInput(main, view, pdf, typst, scope, today, doc, deep)`.
+  `doc` (settled, deep) is a `pdf/read.py:PdfDoc` or None (unreadable: those
+  rules skip); `deep` is `resume/fixtures.py:DeepFacts`. Cached properties:
+  `expected`, `text`, `truth`, `parsed` (`ats/simparse.py`), `comparison`.
+  Rules see only this, never the DB or the file system. `ats/` never imports
+  `pdf/` or Qt: the doc is duck-typed (`ats/rules/_pdf.py`).
+- **Section markers**: the built-in template places `ats-mark(kind)`
+  (`theme.typ`), an invisible `metadata` with the position where each section
+  starts; `compile_resume` queries `<ats-section>` into `TypstFacts.sections`
+  (`section-order`). It has no size: the PDF is unchanged. Custom templates
+  without markers get no `section-order` finding.
+- **The PDF reader** (`pdf/read.py`) reads what Typst writes: classic xref,
+  FlateDecode, Type0/Identity-H fonts with ToUnicode, simple fonts, form
+  XObjects, marked content (artifacts, MCIDs), the structure tree, link
+  annotations. Anything else is listed in `PdfDoc.unsupported` and the rules
+  that need it skip (`doc.supports(...)`): never a false finding. Only
+  `PdfReadError` escapes. Limits: `MAX_PAGES`, `MAX_CONTENT_BYTES`. Filled
+  paths shaped like letters are `Fill.glyph_like`: the deep tier's raster
+  counts their ink as unexplained (`text-as-graphics`, outlined text); images
+  stay explained (the fast `images` rule reports them).
 - **Scopes / severities**: rule scope `template` (parse rules on the extracted
   text, template rules on style / layout) or `content` (the resume's data).
   The resume editor runs `scope="all"`, the template editor `"template"`.
   Severity `fail` (an ATS would likely lose data) or `warn`. `Report.passed` =
   no fail. A rule that raises becomes one `checker-error` fail, never a crash.
 - **Adding an ATS rule**:
-  1. Write a function `check(inp) -> list[Issue]` in `ats/rules/parse.py`,
-     `template.py` or `content.py`, decorated with `@rule(id, scope, severity,
-     title)` (`ats/rules/_base.py`). Give each `Issue` a message, a "how to fix"
-     hint and, if it can be pointed at, a `Location(kind, uid, field)`.
+  1. Write a function `check(inp) -> list[Issue]` in the module of its tier
+     (fast: `parse.py`, `template.py`, `content.py`; settled: `structure.py`,
+     `geometry.py`, `simulated.py`; deep: `deep.py`), decorated with
+     `@rule(id, scope, severity, title, tier=...)` (`ats/rules/_base.py`).
+     Pick the cheapest tier whose facts it needs: per-keystroke work must stay
+     in the `ats` bench budget. Give each `Issue` a message, a "how to fix"
+     hint and, if it can be pointed at, a `Location(kind, uid, field)`. New
+     rules start as `warn`.
   2. It is registered by the module's `RULES` list (`ats/rules/__init__.py`
      collects them; ids are unique). Order = report order within a severity.
   3. Add a passing and a failing case to `tests/test_ats.py`
-     (`test_every_rule_has_a_failing_case` enforces the latter).
-  4. If its `Location` is new, make Show handle it
+     (`test_every_rule_has_a_failing_case` enforces the latter; settled rules
+     edit the sample's `PdfDoc`, see `settled()` / `edit_runs()` there).
+  4. Precision: the built-in template must give no finding from it on the
+     sample and the perf fixtures, in every date format and layout option
+     (`tests/test_ats_corpus.py` checks it in every tier); if it detects a
+     template problem, add a case to `tests/ats_corpus/` (a `case.json` with
+     `expect`, plus a `patch` of the built-in files or whole `.typ` files).
+     A case may trigger no extended rule outside `expect` and `also` (other
+     findings the case rightly causes), so add your rule to `also` where it
+     rightly fires on an existing case.
+  5. If its `Location` is new, make Show handle it
      (`StepPreview.show_location`, `TemplateEditor.show_location`).
-- **Offline rule**: `ats/`, `pdf/extract.py`, `templates/files.py`,
-  `resume/sample.py` and the new UI modules (`ui/ats`, `ui/render_loop.py`,
-  `ui/editor_frame.py`, `ui/template_editor`) import no network module; an AST
-  scan in `tests/test_ats.py` enforces it, and the checker tests run with
-  sockets patched to raise.
-- **Future online checks** (constraints, nothing built): online providers
-  will be opt-in, off by default, configured per machine (like
-  `~/.resume_orchestrator_sync.json`), never in `app_settings` (synced). They
-  get only a locally garbled input (PII replaced by consistent placeholders,
-  structure, dates and lengths kept; the reverse map stays local).
-  `Report.to_json()` and `Finding` must stay stable, serializable dataclasses.
+- **Offline rule**: `ats/`, `ats_online/` (except `transport.py`),
+  `pdf/extract.py`, `pdf/read.py`, `pdf/raster.py`, `templates/files.py`,
+  `resume/sample.py`, `resume/fixtures.py` and the UI modules (`ui/ats`,
+  `ui/render_loop.py`, `ui/editor_frame.py`, `ui/template_editor`) import no
+  network module; an AST scan in `tests/test_ats.py` enforces it, and the
+  checker tests run with sockets patched to raise.
+- **Online checks** build on this (next section): `Report.to_json()` and
+  `Finding` must stay stable, serializable dataclasses; `ats/truth.py` /
+  `ats/parsed.py` are shared with them.
+
+### Online ATS checks
+
+Optional, **off by default**, configured per machine in
+`~/.resumegen_ats_online.json` (`ats_online/config.py`), **never** in
+`app_settings` (synced). Plan and rationale: `docs/plans/ats-online.md`.
+Providers are built in only, one implementation each (no user-defined
+endpoints: the declarative `generic_json` strategy was removed on purpose).
+
+- **Network**: the only traffic is each selected provider's calls (Affinda:
+  one HTTPS request; Eden AI: three, upload / parse / delete, all to
+  api.edenai.run, approved by the user 2026-12-08), sent after the user
+  pressed Send on the review page and confirmed the hosts and calls. `ats_online/transport.py` is the only module of the feature that
+  imports a network module, and it is imported only inside
+  `ui/ats/online_dialog.py:network_send` (at Send). It allows one call per
+  request (`CallBudget`), follows no redirect, keeps no cookies, needs `https://`
+  (plain `http://` only for localhost / 127.0.0.1 / ::1), caps the response at
+  2 MiB, sends `User-Agent: ResumeGen`. No "test connection", no retries.
+  `tests/test_ats_online.py` scans the repo: only `sync/client.py`,
+  `ats_online/transport.py` and `tools/fake_ats_server.py` may import
+  network modules (`tools/online_trial.py` sends through `transport`).
+  Tests reach loopback servers only. **Any new call needs the user's
+  approval.**
+- **Flow** (`ui/ats/online_dialog.py`): Choose (providers) → Review → Results,
+  from the resume editor (`StepPreview`, the resume anonymized) and from the
+  template editor (`TemplateEditor`, `sample=True`: the synthetic sample
+  rendered with the template as edited, whatever the preview shows, sent as
+  typed (`run.prepare_sample` / `anonymize.as_typed`); the leak scan looks
+  for the library's personal values, minus those the sample itself
+  contains, so a template that prints them is caught).
+  Choose offers "Run all online checks" (every ready provider, also ones set
+  up later; the individual boxes ticked and greyed out) or a pick of
+  providers; both are remembered (`OnlineConfig.select_all` /
+  `last_selection`; nothing remembered = all).
+  Review anonymizes a deep copy of `main` (`run.prepare`), renders it with the
+  resume's own template (`RenderLoop(check=False)`), extracts its text, builds
+  each provider's frozen `HttpRequest` and runs the leak scan on a worker.
+  Send is enabled only when (`send_problems()`): the render and requests are
+  for the current outgoing state, every request was built, every leak hit is
+  fixed or acknowledged, and "I reviewed what will be sent" is ticked. Any
+  edit clears the tick and the acknowledgements. The request objects shown
+  are the objects sent; a call built from an earlier response (Eden AI's
+  parse / delete take the upload's file id) is shown with a placeholder
+  (`Step.preview`), and is checked again at send time to go to the
+  provider's host (`run.send_steps`). The resume document is never written; results live
+  in the `StepPreview` only (button "Online: N issues", "(older version)"
+  after an edit).
+- **Anonymizing** (`ats_online/anonymize.py`, `pii.py`, `standins.py`): every
+  word keeps its length. Names, locations, employers and schools get
+  **stand-in words** (`standins.POOLS`: first / last names, cities, countries,
+  country codes, sample company words such as "Globex"; the same length, the
+  closest in width of a few, two joined when none is free): "Alex Example,
+  Lisbon, PT" → "Emil Mendoza, Dallas, BR". Names: particles ("de la",
+  "van der", "bin": `NAME_PARTICLES`) kept, hyphenated parts one name, the
+  first half first names. Places, per part between commas: a city, a country
+  or a code; multi-word ones from `PHRASES` ("New York" → "San Jose"), else
+  word by word; a country word stays a country ("Mexico City, Mexico" →
+  "Uganda City, Uganda"); local names and accent-free spellings of an
+  original are never its stand-in ("Brasil" never → "Brazil", `ALIASES`).
+  Names are done first, then places, then organizations, so a word gets its
+  stand-in from the first list that meets it ("Leuven" a city, also in "KU
+  Leuven"). "Remote" and the like (`PLACE_KEEP`), "Greater" / "Area" /
+  "City" (`PLACE_GENERIC`) and generic organization words ("University",
+  "Instituto", "of", "Labs", "Corp", "SE": `ORG_KEEP`) are kept when the value
+  has another word. Everything
+  else personal, and any word a list can't serve (non-Latin script, digits,
+  short all-caps acronyms), has every letter / digit replaced by one of the
+  same case and width class (ASCII: i/j, f/l/r/t, m/w, the rest; other
+  scripts: letters of the document's own script). Replacements are
+  consistent and injective per check (a word keeps its first stand-in
+  everywhere), never equal to an original, another original or a common
+  word; `AnonymizeError` (fail closed) when impossible. `FIELD_RULES` lists
+  every field's default rule (`RULES`: kept for job title, degree, field,
+  skills, dates); the user can change each one in Settings → Online checker
+  → Anonymizer (`OnlineConfig.field_rules`, only the changes, merged by
+  `anonymize.field_rules`; a new field needs an entry there to appear);
+  **an unlisted field is anonymized**. Every rule works on every field
+  (`test_anonymize.py::test_every_rule_on_every_field`). Dates are
+  sent as typed by default. Emails keep the shape and a real TLD; phones keep `+`, the
+  country code and separators; URLs keep the scheme, `www.` and public
+  platform hosts (`vocab.PLATFORM_HOSTS`). In every free-text field
+  (summary, bullets, project text, languages) the resume's own personal
+  values are replaced (with their field's stand-ins). Only in the **summary**
+  (`pii.DETECT_IN`) are patterns (email, URL, domain, phone, handle) also
+  replaced and other capitalized words *suggested* (amber, "Anonymize") but
+  sent as typed; elsewhere nothing is picked by pattern or guess (the user's
+  decision, 2026-12-08), and the leak scan still flags the resume's own
+  values typed differently (a phone's digits). On the review page
+  the user can also select words in any field ("Anonymize selection" or
+  the right-click menu; `outgoing.whole_words` widens a partial selection):
+  `Outgoing.anonymize_word` replaces them everywhere by the letter rule and
+  the leak scan then looks for them. uids / origin_ids stay
+  local; providers get the whitelisted view (`run.VIEW_WHITELIST`), never
+  `style`.
+- **Leak scan** (`ats_online/leak.py`): every original value (3+ chars), name
+  token, email part, host / handle, the phone's digits and every word anonymized
+  by hand, searched (normalized, word boundaries) in each request's URL
+  (also percent-decoded), non-secret headers and body, the PDF's extracted
+  text and its raw bytes (streams inflated except fonts / images, strings
+  decoded; Latin-1, UTF-8, UTF-16BE). An unreadable stream is a hit.
+- **Results** (`ats_online/deanonymize.py`): spelling / unknown-name issues about
+  anonymized words (and kept generic ones) only are dropped; anonymized tokens
+  and TLDs are mapped back; `Finding.rule_id` is `online:<provider>:<code>`, scope
+  `content`; Show uses `StepPreview.show_location`.
+- **Built-in providers** (`ats_online/accounts.py`, `ats_online/providers/`):
+  Affinda's Resume Parser, one call (`POST
+  https://resume-parser.<region>/v1/resumes/parse`, only the PDF; region +
+  API key, nothing to set up in Affinda's app; its v3 Documents API with
+  workspaces was dropped on purpose), and Eden AI (upload → `universal-ai`
+  `ocr/resume_parser/<parser>` → delete, all to api.edenai.run; the delete
+  also runs after a failed parse, and a failed delete is a note on the
+  result: the upload expires after a day anyway). Account
+  settings (API key, region, parser) are on Settings →
+  Online checker and live only in `~/.resumegen_ats_online.json`
+  (`OnlineConfig.accounts`, 0600): never in the database, never sent except
+  to that provider's host. A ready account is a "Check online…"
+  provider (`OnlineConfig.builtin_providers`, strategies in
+  `strategies/builtin.py`; Eden AI's is named after its parser, "Eden AI
+  (Affinda)"). The Resume Parser answers on all three regions' hosts
+  (checked without a key, 2026-12-08). Eden AI's reader
+  (`providers/edenai.py:read`) reads its standard resume schema, the same
+  for every parser (tried: affinda, extracta, klippa, openai); a current
+  job's end is "Present", empty or the day of the parse. `tools/online_trial.py`
+  sends the synthetic sample to either, after the user types `send`
+  (`docs/ats-online-trial.md`).
+- **Comparing a parser's reading** (`ats_online/compare.py`): the provider's
+  JSON → `ats/parsed.py` `ParsedResume` (`providers/<id>.py:read`) →
+  `compare_read(parsed, payload.truth, name)`: jobs lined up by
+  title / employer / start (`match_jobs`), values normalized, dates at the
+  precision both sides have, skills matched on the parser's text and its
+  taxonomy name (parenthesis, plural s and longer names ignored). It reuses
+  `ats.parsed.compare` (with a `Voice`: "Affinda read …" instead of "A basic
+  ATS would read …") and adds an employer / title read with extra text
+  (`EXTRA`) and unread links. `run.check_provider` returns `Checked(report,
+  rows)`; both are mapped back (`deanonymize_text`) before they reach the UI,
+  where `ReadTable` shows the rows (✓ / ≈ / ✗, double-click = Show) above the
+  findings.
+- **Adding a provider**: its account fields in `accounts.py`, its requests and
+  response reader (`read(body) -> ParsedResume`) in `providers/<id>.py`, a
+  strategy in `strategies/builtin.py` (subclass `_Builtin`: `build_request`,
+  or `build_steps` for several calls, and `read`; no I/O) registered in
+  `STRATEGIES`, and its ready account turned into a `Provider` in
+  `OnlineConfig.builtin_providers`. Every call goes to the provider's own
+  host, exactly one carries the resume and is built before the review
+  (`run._steps` enforces both). A new provider, or new calls, need the
+  user's approval. Tests with hand-written responses in
+  `tests/test_ats_online.py` (`tools/fake_ats_server.py` for loopback:
+  `affinda_parser_body`, `edenai_parser_body`, `edenai_reply`).
 
 ---
 
@@ -471,8 +711,9 @@ Optional, off by default, never required for local use. See `sync/` and
   opens no DB connection.
 - Typst compile releases the GIL; keep heavy pure-Python work out of the render
   worker, it stalls the UI thread.
-- Bench: `tools/bench_preview.py` (stages include `ats_extract` / `ats_rules`;
-  keypress → painted excludes the check); correctness:
+- Bench: `tools/bench_preview.py` (stages include `ats_extract` / `ats_rules`
+  and the settled tier's `ats_read` / `ats_settled_rules`, budget `settled`;
+  keypress → painted excludes the checks); correctness:
   `tests/test_pdf_correctness.py`.
   Results and the deferred work list: `docs/perf/preview-baseline.md`.
 

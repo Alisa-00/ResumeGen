@@ -1,0 +1,4 @@
+{"about": "Skills placed at the top of the page with place(): stored last, shown first.",
+ "patch": {"main.typ": [["    ats-mark(key); skills(data.keywords)", "    place(top + right, dy: 0pt, float: false, block(width: 40%, { ats-mark(key); skills(data.keywords) }))"]]},
+ "expect": ["section-order"],
+ "also": ["overlap"]}

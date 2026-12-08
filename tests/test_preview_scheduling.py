@@ -10,6 +10,10 @@ Run:  uv run python tests/test_preview_scheduling.py
     and it uses the newest state (latest wins, no queue)
   - the save is deferred until the preview settles, saves what was rendered
     (the resume_doc column), and is flushed immediately when the page is hidden
+  - the ATS report follows the preview; stale reports are dropped; the settled
+    tier and then the deep tier (resumes of up to DEEP_MAX_PAGES pages) refine
+    the report once typing pauses, without dimming the bar; an edit stops the
+    deep tier between two variant renders
 """
 
 from __future__ import annotations
@@ -262,6 +266,133 @@ def test_fast_typing_gives_one_final_report_for_latest_state() -> None:
         assert "contact-email" in step._report.rule_ids()
     finally:
         _close(step, db)
+
+
+# ── settled and deep tiers ────────────────────────────────────────────
+
+
+def _tier_ids(tier: str) -> set[str]:
+    from ats import RULES
+    return {r.id for r in RULES if r.tier == tier}
+
+
+def _record_refined(step: StepPreview) -> list[tuple[str, int, object]]:
+    events: list[tuple[str, int, object]] = []
+    loop = step.render_loop
+    loop.checked.connect(lambda token, r: events.append(("checked", token, r)))
+    loop.refined.connect(lambda token, r: events.append(("refined", token, r)))
+    return events
+
+
+def test_settled_report_follows_the_fast_one() -> None:
+    step, db = _new_step()
+    try:
+        events = _record_refined(step)
+        _editor(step).insertPlainText(" Quokka")
+        assert _spin(lambda: any(e[0] == "refined" for e in events), 15_000), events
+        token = step.render_loop.token
+        kinds = [(kind, t) for kind, t, _r in events]
+        assert kinds.index(("checked", token)) < kinds.index(("refined", token)), kinds
+        report = next(r for kind, t, r in events if kind == "refined" and t == token)
+        assert _tier_ids("settled") <= set(report.passed_rules) | report.rule_ids()
+        assert step._report is report, "the editor shows the merged report"
+        assert not step.ats_bar.is_checking(), "the settled tier never dims the bar"
+    finally:
+        _close(step, db)
+
+
+def test_change_before_settling_cancels_the_settled_tier() -> None:
+    step, db = _new_step()
+    try:
+        events = _record_refined(step)
+        editor = _editor(step)
+        editor.insertPlainText(" A")
+        assert _spin(lambda: any(e[0] == "checked" for e in events))
+        first = step.render_loop.token
+        editor.insertPlainText(" B")  # within SETTLE_MS of the fast report
+        assert _spin(lambda: any(e[0] == "refined" and e[1] != first for e in events), 15_000)
+        refined = [t for kind, t, _r in events if kind == "refined"]
+        assert first not in refined, f"a superseded state was refined: {events}"
+        assert refined[-1] == step.render_loop.token
+    finally:
+        _close(step, db)
+
+
+def test_deep_tier_follows_the_settled_one() -> None:
+    step, db = _new_step()
+    try:
+        events = _record_refined(step)
+        _editor(step).insertPlainText(" Wombat")
+        token_now = lambda: step.render_loop.token  # noqa: E731
+        refined = lambda: [r for kind, t, r in events  # noqa: E731
+                           if kind == "refined" and t == token_now()]
+        assert _spin(lambda: len(refined()) == 2, 30_000), events
+        settled, deep = refined()
+        assert not _tier_ids("deep") & (set(settled.passed_rules) | settled.rule_ids())
+        assert _tier_ids("deep") <= set(deep.passed_rules) | deep.rule_ids(), deep
+        assert set(settled.passed_rules) <= set(deep.passed_rules) | deep.rule_ids()
+        assert step._report is deep and not step.ats_bar.is_checking()
+        _spin(lambda: False, 300)
+        assert len(refined()) == 2, "the deep tier ran twice for one state"
+    finally:
+        _close(step, db)
+
+
+def test_edit_stops_the_deep_tier() -> None:
+    import resume.fixtures as fixtures
+
+    step, db = _new_step()
+    original = fixtures.run_variant
+    variants: list[int] = []
+    try:
+        events = _record_refined(step)
+        editor = _editor(step)
+        editor.insertPlainText(" A")
+        assert _spin(lambda: any(k == "refined" for k, _t, _r in events), 15_000), events
+        first = next(t for k, t, _r in events if k == "refined")
+        assert first == step.render_loop.token
+        fixtures.run_variant = lambda *a, **k: (variants.append(1), original(*a, **k))[1]
+        editor.insertPlainText(" B")  # the deep tier for " A" has just started
+        assert _spin(lambda: any(k == "refined" and t != first for k, t, _r in events), 15_000)
+        assert sum(1 for k, t, _r in events if k == "refined" and t == first) == 1, events
+        stale_runs = len(variants)
+        assert stale_runs <= 2, f"the stale deep tier rendered {stale_runs} variants"
+    finally:
+        fixtures.run_variant = original
+        _close(step, db)
+
+
+def test_long_resumes_skip_the_deep_tier() -> None:
+    import resume.fixtures as fixtures
+    import ui.render_loop as render_loop
+
+    step, db = _new_step()
+    limit, original = render_loop.DEEP_MAX_PAGES, fixtures.run_variant
+    variants: list[int] = []
+    try:
+        render_loop.DEEP_MAX_PAGES = 0  # the 1-page fixture counts as long
+        fixtures.run_variant = lambda *a, **k: (variants.append(1), original(*a, **k))[1]
+        events = _record_refined(step)
+        _editor(step).insertPlainText(" Numbat")
+        assert _spin(lambda: any(k == "refined" for k, _t, _r in events), 15_000), events
+        _spin(lambda: False, 600)  # the deep tier would have started and finished by now
+        refined = [r for k, _t, r in events if k == "refined"]
+        assert len(refined) == 1 and not variants, f"deep tier ran: {len(refined)}, {variants}"
+        assert not _tier_ids("deep") & (set(refined[0].passed_rules) | refined[0].rule_ids())
+    finally:
+        render_loop.DEEP_MAX_PAGES, fixtures.run_variant = limit, original
+        _close(step, db)
+
+
+def test_destroyed_loop_stops_its_checks() -> None:
+    from shiboken6 import delete
+
+    from ui.render_loop import RenderLoop
+    loop = RenderLoop(lambda: "{}")
+    latest = loop._latest
+    before = latest.change
+    delete(loop)  # an editor closed while a deep check runs
+    assert latest.change != before, "in-flight checks would keep running"
 
 
 # ── runner ────────────────────────────────────────────────────────────

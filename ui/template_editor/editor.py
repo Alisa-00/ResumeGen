@@ -7,11 +7,20 @@ Same layout as the resume editor (ui/editor_frame.py): header, ATS bar, the
 findings panel above [Layout | Source tabs | PDF preview]. The preview renders
 sample data or the user's library with exactly the style a resume using the
 template would get.
+
+"Check online…" (only when online checks are enabled in
+~/.resumegen_ats_online.json) sends the synthetic SAMPLE resume rendered with
+the template as edited, whatever the preview shows, after the same review
+and confirmation as the resume editor's (ui/ats/online_dialog.py,
+``sample=True``); the leak scan looks for the library's personal values.
+Results live in memory only.
 """
 
 from __future__ import annotations
 
 import copy
+import hashlib
+import json
 
 from PySide6.QtCore import Qt, Signal
 from PySide6.QtWidgets import (
@@ -60,12 +69,16 @@ class TemplateEditor(QWidget):
         self._render_failed = False
         self._render_pending = False
         self._was_dirty = False
+        self.online_btn: QPushButton | None = None  # created in showEvent, if enabled
+        self._online_results: list | None = None  # [(Provider, Checked | str)], memory only
+        self._online_hash = ""  # sha256 of the sample + style the results are for
 
         self.render_loop = RenderLoop(self._main_json, scope="template", parent=self)
         self.render_loop.started.connect(lambda _t: self.ats_bar.set_checking(True))
         self.render_loop.rendered.connect(self._on_rendered)
         self.render_loop.failed.connect(self._on_failed)
         self.render_loop.checked.connect(self._on_checked)
+        self.render_loop.refined.connect(self._on_checked)
 
         self.layout_form = LayoutForm()
         self.layout_form.changed.connect(self._on_change)
@@ -110,6 +123,7 @@ class TemplateEditor(QWidget):
         self.data_combo.currentIndexChanged.connect(
             lambda _i: self.set_preview_data(self.data_combo.currentData()))
         row.addWidget(self.data_combo)
+        self._header_row = row
         self.revert_btn = QPushButton("Revert")
         self.revert_btn.clicked.connect(self.revert)
         row.addWidget(self.revert_btn)
@@ -126,7 +140,9 @@ class TemplateEditor(QWidget):
         self._tpl = copy.deepcopy(tpl)
         self._baseline = copy.deepcopy(tpl)
         self._stored = stored
+        self._online_results, self._online_hash = None, ""  # they were another template's
         self._show_template()
+        self._update_online_btn()
 
     def _show_template(self) -> None:
         self.name_edit.blockSignals(True)
@@ -164,6 +180,7 @@ class TemplateEditor(QWidget):
     def _on_change(self) -> None:
         self._update_dirty()
         self._request()
+        self._update_online_btn()
 
     def _on_source_change(self) -> None:
         self.layout_form.update_banner()
@@ -207,6 +224,7 @@ class TemplateEditor(QWidget):
 
     def showEvent(self, event) -> None:
         super().showEvent(event)
+        self._show_online_btn()
         if self._render_pending:
             self._request()
 
@@ -236,6 +254,68 @@ class TemplateEditor(QWidget):
         self._report = report
         self.ats_bar.set_report(report, checking=self.render_loop.checking())
         self.ats_panel.set_report(report, self._tpl.get("name") or "")
+
+    # ── online check (the sample resume) ──────────────────────────────
+
+    def _show_online_btn(self) -> None:
+        # The per-machine config is read when the editor is shown, never per edit.
+        from ats_online.config import OnlineConfig
+
+        active = self._online_results is not None or OnlineConfig.load().is_active()
+        if active and self.online_btn is None:
+            self.online_btn = QPushButton("Check online…")
+            self.online_btn.setToolTip("Send the sample resume (made-up data), rendered with "
+                                       "this template, to the online ATS checks set up in "
+                                       "Settings (you review it first)")
+            self.online_btn.clicked.connect(lambda: self.open_online_check())
+            self._header_row.insertWidget(self._header_row.indexOf(self.revert_btn),
+                                          self.online_btn)
+        if self.online_btn is not None:
+            self.online_btn.setVisible(active)
+            self._update_online_btn()
+
+    def _sample_json(self) -> str:
+        """The sample resume with this template's style, as the check sends it."""
+        if model.SAMPLE not in self._data_mains:
+            self._data_mains[model.SAMPLE] = sample_main()
+        return model.preview_json(self._tpl, self._data_mains[model.SAMPLE])
+
+    def _update_online_btn(self) -> None:
+        if self.online_btn is None:
+            return
+        if self._online_results is None:
+            self.online_btn.setText("Check online…")
+            return
+        reports = [r.report for _p, r in self._online_results if not isinstance(r, str)]
+        n = sum(len(r.findings) for r in reports)
+        text = f"Online: {n} issue{'s' if n != 1 else ''}" if n else (
+            "Online: passed" if reports else "Online: failed")
+        if hashlib.sha256(self._sample_json().encode()).hexdigest() != self._online_hash:
+            text += " (older version)"
+        self.online_btn.setText(text)
+
+    def open_online_check(self, send=None, confirm=None):
+        """The online check of the sample with this template; with results,
+        it opens on them."""
+        from ats_online.config import OnlineConfig
+        from ui.ats.online_dialog import OnlineCheckDialog
+
+        sample_json = self._sample_json()
+        start_hash = hashlib.sha256(sample_json.encode()).hexdigest()
+        library = resume_doc.build(self.db, None)["main"]  # the leak scan's values
+        dlg = OnlineCheckDialog(json.loads(sample_json), OnlineConfig.load(), self,
+                                results=self._online_results, send=send, confirm=confirm,
+                                sample=True, library_main=library)
+        dlg.setAttribute(Qt.WidgetAttribute.WA_DeleteOnClose)
+        dlg.show_requested.connect(self.show_location)
+
+        def store(results: list) -> None:
+            self._online_results, self._online_hash = results, start_hash
+            self._update_online_btn()
+
+        dlg.results_ready.connect(store)
+        dlg.open()
+        return dlg
 
     # ── Show ──────────────────────────────────────────────────────────
 

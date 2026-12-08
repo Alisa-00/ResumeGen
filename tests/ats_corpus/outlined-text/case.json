@@ -1,0 +1,3 @@
+{"about": "A line of text drawn as vector outlines (letter shapes, no text): an ATS reads nothing there.",
+ "patch": {"main.typ": [["#for key in data.section_order {", "#import \"outlined.typ\": outlined-line\n#outlined-line(36)\n#for key in data.section_order {"]]},
+ "expect": ["text-as-graphics"]}

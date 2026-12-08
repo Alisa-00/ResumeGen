@@ -42,7 +42,7 @@ from pathlib import Path
 
 import typst
 
-from ats.facts import TypstFacts
+from ats.facts import SectionMark, TypstFacts
 from templates import files as template_files
 
 BUILTIN_TEMPLATE_DIR = template_files.BUILTIN_DIR
@@ -257,25 +257,54 @@ def compile_resume(data: dict, files: dict | None = None) -> Compiled:
             )
         except typst.TypstError as e:
             raise _template_error(e, root) from None
-        headings, images = _query(compiler)
+        headings, images, marks = _query(compiler)
     _report(warnings)
     messages = tuple(dict.fromkeys(getattr(w, "message", str(w)) for w in warnings))
     facts = TypstFacts(
         headings=tuple(_flatten(h).strip() for h in json.loads(headings)),
         image_count=len(json.loads(images)),
         warnings=messages,
+        sections=_section_marks(marks),
     )
     return Compiled(pdf, facts)
 
 
-def _query(compiler: typst.Compiler) -> tuple[str, str]:
-    """Headings and images of the last compile, as JSON (lists)."""
+def _query(compiler: typst.Compiler) -> tuple[str, str, str]:
+    """Headings, images and the section markers (``ats-mark`` in theme.typ)
+    of the last compile, as JSON (lists)."""
     try:
         return (compiler.query("heading", field="body", format="json"),
-                compiler.query("image", format="json"))
+                compiler.query("image", format="json"),
+                compiler.query("<ats-section>", field="value", format="json"))
     except typst.TypstError as e:  # the PDF is fine; the checker gets no facts
         print(f"[PDF] Typst query failed: {e}", file=sys.stderr)
-        return "[]", "[]"
+        return "[]", "[]", "[]"
+
+
+def _pt(value: object) -> float | None:
+    """A queried length ("70.87pt") in points."""
+    if isinstance(value, int | float):
+        return float(value)
+    if isinstance(value, str) and value.endswith("pt"):
+        try:
+            return float(value[:-2])
+        except ValueError:
+            return None
+    return None
+
+
+def _section_marks(marks_json: str) -> tuple[SectionMark, ...]:
+    """Where each section starts (page, x, y in points), in document order.
+    Markers a custom template made up are skipped."""
+    out = []
+    for mark in json.loads(marks_json):
+        pos = mark.get("pos") if isinstance(mark, dict) else None
+        if not isinstance(pos, dict) or not isinstance(mark.get("kind"), str):
+            continue
+        x, y, page = _pt(pos.get("x")), _pt(pos.get("y")), pos.get("page")
+        if x is not None and y is not None and isinstance(page, int):
+            out.append(SectionMark(mark["kind"], page, x, y))
+    return tuple(out)
 
 
 def _flatten(node: object) -> str:

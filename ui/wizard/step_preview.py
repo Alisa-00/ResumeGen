@@ -12,6 +12,10 @@ library" and "Save to library".
 Each render is followed by the ATS check: the bar under the header shows the
 verdict, Details opens the findings, and a finding's Show expands the item it
 points at. The check never blocks the preview or the download.
+
+"Check online…" (hidden unless ~/.resumegen_ats_online.json enables it) opens
+ui/ats/online_dialog.py: an anonymized copy, reviewed and confirmed before anything
+is sent. Its results are kept in this instance only.
 """
 
 from __future__ import annotations
@@ -139,6 +143,8 @@ class StepPreview(QWidget):
         self._pdf_bytes: bytes | None = None
         self._unsaved_main: str | None = None  # last rendered main, not yet saved
         self._report: Report | None = None  # last ATS report shown
+        self._online_results: list | None = None  # [(Provider, Checked | str)], memory only
+        self._online_hash = ""  # sha256 of the main JSON the online check started from
 
         self._doc: dict = doc if doc is not None else self._load_doc()
         self._ctx = EditorContext(self._doc, self._on_change, self._promote)
@@ -148,6 +154,7 @@ class StepPreview(QWidget):
         self.render_loop.rendered.connect(self._on_rendered)
         self.render_loop.failed.connect(self._on_render_failed)
         self.render_loop.checked.connect(self._on_checked)
+        self.render_loop.refined.connect(self._on_checked)
 
         self._save_timer = QTimer(self)
         self._save_timer.setSingleShot(True)
@@ -249,6 +256,10 @@ class StepPreview(QWidget):
         dl_btn = primary_btn("↓ Download PDF")
         save_btn.clicked.connect(lambda: self._save())
         dl_btn.clicked.connect(self._download)
+        # "Check online…" is created only when online checks are enabled
+        # (showEvent): with them off, the header is exactly as before.
+        self.online_btn: QPushButton | None = None
+        self._header_layout = tl
 
         tl.addWidget(back)
         tl.addSpacing(8)
@@ -297,6 +308,8 @@ class StepPreview(QWidget):
     def _on_change(self):
         """Called on any edit. Renders as soon as no render is in flight."""
         self.render_loop.request()
+        if self._online_results is not None:
+            self._update_online_btn()
         self._status_lbl.setText("Updating...")
 
     def _on_rendered(self, token: int, rendered: Rendered):
@@ -382,6 +395,67 @@ class StepPreview(QWidget):
     def _on_back(self) -> None:
         self._flush_pending_save()
         self.back_requested.emit()
+
+    # ── online check ──────────────────────────────────────────────────
+
+    def showEvent(self, event):
+        # The per-machine config is read when the editor is shown, never per keystroke.
+        from ats_online.config import OnlineConfig
+
+        active = self._online_results is not None or OnlineConfig.load().is_active()
+        if active and self.online_btn is None:
+            self.online_btn = QPushButton("Check online…")
+            self.online_btn.setToolTip("Send an anonymized copy of this resume to the online "
+                                       "ATS checks set up in Settings (you review it first)")
+            self.online_btn.clicked.connect(lambda: self.open_online_check())
+            at = self._header_layout.indexOf(self._template_picker) + 1
+            self._header_layout.insertWidget(at, self.online_btn)
+        if self.online_btn is not None:
+            self.online_btn.setVisible(active)
+            self._update_online_btn()
+        super().showEvent(event)
+
+    def _main_hash(self) -> str:
+        import hashlib
+
+        return hashlib.sha256(self._main_json().encode("utf-8")).hexdigest()
+
+    def _update_online_btn(self) -> None:
+        if self.online_btn is None:
+            return
+        if self._online_results is None:
+            self.online_btn.setText("Check online…")
+            return
+        reports = [r.report for _p, r in self._online_results if not isinstance(r, str)]
+        n = sum(len(r.findings) for r in reports)
+        text = f"Online: {n} issue{'s' if n != 1 else ''}" if n else (
+            "Online: passed" if reports else "Online: failed")
+        if self._main_hash() != self._online_hash:
+            text += " (older version)"
+        self.online_btn.setText(text)
+
+    def open_online_check(self, send=None, confirm=None):
+        """The online check dialog; with results, it opens on them."""
+        from ats_online.config import OnlineConfig
+        from ui.ats.online_dialog import OnlineCheckDialog
+
+        origin = self._doc.get("origin") or {}
+        library = tuple(k.get("name", "") for k in origin.get("keywords") or []
+                        if isinstance(k, dict))
+        start_hash = self._main_hash()
+        dlg = OnlineCheckDialog(self._doc["main"], OnlineConfig.load(), self,
+                                results=self._online_results, send=send, confirm=confirm,
+                                keyword_library=library)
+        dlg.setAttribute(Qt.WidgetAttribute.WA_DeleteOnClose)
+        dlg.show_requested.connect(self.show_location)
+
+        def store(results: list) -> None:
+            self._online_results, self._online_hash = results, start_hash
+            self._update_online_btn()
+
+        dlg.results_ready.connect(store)
+        dlg.open()
+        return dlg
 
     def hideEvent(self, event):
         # Covers leaving the wizard page and closing the window.

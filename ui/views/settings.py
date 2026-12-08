@@ -15,11 +15,14 @@ from PySide6.QtWidgets import (
     QMessageBox,
     QFileDialog,
     QSizePolicy,
+    QTabWidget,
 )
 
 from db.database import Database
 from ui.widgets import section_title, hline, primary_btn, field, check_box, scrollable
-from sync.config import SyncConfig
+from ats_online.config import CONFIG_PATH as ONLINE_CONFIG_PATH
+from sync.config import CONFIG_PATH as SYNC_CONFIG_PATH, SyncConfig
+from ui.ats.online_settings import OnlineSettings
 from version import APP_VERSION, version_str
 
 DATE_FORMAT_OPTIONS: list[tuple[str, str]] = [
@@ -37,6 +40,13 @@ SECTION_LABELS: dict[str, str] = {
     "projects": "Projects",
     "keywords": "Skills / Keywords",
 }
+
+
+def _grey(text: str) -> QLabel:
+    label = QLabel(text)
+    label.setWordWrap(True)
+    label.setStyleSheet("color: #a6adc8;")
+    return label
 
 
 # ── section order widget ──────────────────────────────────────────────
@@ -128,58 +138,75 @@ class SectionOrderWidget(QWidget):
 
 
 class SettingsView(QWidget):
+    """Settings, in tabs:
+
+    - Templates: the default template for new applications (templates are
+      edited on the Templates page).
+    - Generator: date format, default section order / visibility, PDF download.
+      Templates + Generator are app_settings (inside the database: synced).
+    - Sync: ~/.resume_orchestrator_sync.json (this computer only).
+    - Online checker: ~/.resumegen_ats_online.json (this computer only, 0600).
+    - About: version and where each kind of data is stored.
+    """
+
+    TABS = ("Templates", "Generator", "Sync", "Online checker", "About")
+
     def __init__(self, db: Database, window=None, parent=None):
         super().__init__(parent)
         self.db = db
         self.window_ = window  # AppWindow, for triggering background sync
 
         settings = self.db.get_settings() or {}
+        self.tabs = QTabWidget()
+        self.tabs.setDocumentMode(True)
+        # Each tab scrolls on its own (the UI runs at a ~2.5x font scale): without
+        # a scroll area a layout compresses its children below their minimum.
+        for title, build in zip(self.TABS, (self._build_templates_tab, self._build_generator_tab,
+                                            self._build_sync_tab, self._build_online_tab,
+                                            self._build_about_tab)):
+            inner = QWidget()
+            lay = QVBoxLayout(inner)
+            lay.setContentsMargins(24, 16, 24, 16)
+            lay.setSpacing(12)
+            build(lay, settings)
+            lay.addStretch()
+            self.tabs.addTab(scrollable(inner), title)
 
-        # The page is taller than the window on most screens (the UI runs at a
-        # ~2.5x font scale), so it lives in a scroll area — without one the
-        # layout compresses every child below its minimum and the lower half
-        # (Sync) becomes unreachable.
-        inner = QWidget()
-        outer = QVBoxLayout(inner)
-        outer.setContentsMargins(24, 16, 24, 16)
-        outer.setSpacing(12)
+        root = QVBoxLayout(self)
+        root.setContentsMargins(0, 0, 0, 0)
+        title = section_title("Settings")
+        title.setContentsMargins(24, 16, 24, 0)
+        root.addWidget(title)
+        root.addWidget(self.tabs)
 
-        outer.addWidget(section_title("Settings"))
-        outer.addWidget(hline())
+    def show_tab(self, title: str) -> None:
+        self.tabs.setCurrentIndex(self.TABS.index(title))
 
-        # default template
+    # ── templates / generator (app_settings) ──────────────────────────
+
+    def _save_button(self, outer: QVBoxLayout) -> None:
+        save_btn = primary_btn("Save Settings")
+        save_btn.setSizePolicy(QSizePolicy.Policy.Maximum, QSizePolicy.Policy.Fixed)
+        save_btn.clicked.connect(self._save)
+        outer.addWidget(save_btn)
+
+    def _build_templates_tab(self, outer: QVBoxLayout, settings: dict) -> None:
         outer.addWidget(QLabel("Default template"))
+        outer.addWidget(_grey("New applications start with this template. Each resume can "
+                              "switch template in its editor."))
         self._tmpl_combo = QComboBox()
         self._tmpl_combo.setFixedWidth(300)
         self._load_templates(settings.get("default_template_id"))
         outer.addWidget(self._tmpl_combo)
+        edit_btn = QPushButton("Edit templates…")
+        edit_btn.setSizePolicy(QSizePolicy.Policy.Maximum, QSizePolicy.Policy.Fixed)
+        edit_btn.clicked.connect(self._open_templates)
+        outer.addWidget(edit_btn)
+        outer.addSpacing(8)
+        self._save_button(outer)
 
-        # PDF output
-        outer.addSpacing(4)
-        outer.addWidget(hline())
-        outer.addWidget(QLabel("PDF Output"))
-
-        folder_row = QHBoxLayout()
-        self._pdf_folder = field("Default save folder for PDFs")
-        self._pdf_folder.setText(settings.get("pdf_output_folder") or "")
-        browse_btn = QPushButton("Browse…")
-        browse_btn.clicked.connect(self._browse_folder)
-        folder_row.addWidget(self._pdf_folder)
-        folder_row.addWidget(browse_btn)
-        outer.addLayout(folder_row)
-
-        outer.addWidget(
-            QLabel("Filename template  (tokens: {company}  {position}  {date})")
-        )
-        self._pdf_filename = field("{company}_{position}_{date}")
-        self._pdf_filename.setText(
-            settings.get("pdf_filename_template") or "{company}_{position}_{date}"
-        )
-        outer.addWidget(self._pdf_filename)
-
-        # date display format
-        outer.addSpacing(4)
-        outer.addWidget(hline())
+    def _build_generator_tab(self, outer: QVBoxLayout, settings: dict) -> None:
+        outer.addWidget(_grey("Defaults for new resumes and their PDF download."))
         outer.addWidget(QLabel("Date display format"))
         self._date_fmt_combo = QComboBox()
         self._date_fmt_combo.setFixedWidth(300)
@@ -190,16 +217,10 @@ class SettingsView(QWidget):
                 self._date_fmt_combo.setCurrentIndex(self._date_fmt_combo.count() - 1)
         outer.addWidget(self._date_fmt_combo)
 
-        # section order
         outer.addSpacing(4)
         outer.addWidget(hline())
         outer.addWidget(QLabel("Default section order & visibility"))
-
-        hint = QLabel("▲▼ to reorder · check to enable · uncheck to disable")
-        hint.setWordWrap(True)
-        hint.setStyleSheet("color: #a6adc8;")
-        outer.addWidget(hint)
-
+        outer.addWidget(_grey("▲▼ to reorder · check to enable · uncheck to disable"))
         order_raw = (
             settings.get("section_order")
             or '["contact","summary","experience","education","languages","projects","keywords"]'
@@ -208,37 +229,71 @@ class SettingsView(QWidget):
             settings.get("sections_enabled")
             or '{"contact":1,"summary":1,"experience":1,"education":1,"languages":1,"projects":1,"keywords":1}'
         )
-
         order = [k for k in json.loads(order_raw) if k != "custom"]
-        enabled = {
-            k: bool(v) for k, v in json.loads(enabled_raw).items() if k != "custom"
-        }
-
+        enabled = {k: bool(v) for k, v in json.loads(enabled_raw).items() if k != "custom"}
         for key in SECTION_LABELS:
             if key not in order:
                 order.append(key)
             if key not in enabled:
                 enabled[key] = True
-
         self._section_order = SectionOrderWidget(order, enabled)
         outer.addWidget(self._section_order)
 
+        outer.addSpacing(4)
+        outer.addWidget(hline())
+        outer.addWidget(QLabel("PDF download"))
+        folder_row = QHBoxLayout()
+        self._pdf_folder = field("Default save folder for PDFs")
+        self._pdf_folder.setText(settings.get("pdf_output_folder") or "")
+        browse_btn = QPushButton("Browse…")
+        browse_btn.clicked.connect(self._browse_folder)
+        folder_row.addWidget(self._pdf_folder)
+        folder_row.addWidget(browse_btn)
+        outer.addLayout(folder_row)
+        outer.addWidget(QLabel("Filename template  (tokens: {company}  {position}  {date})"))
+        self._pdf_filename = field("{company}_{position}_{date}")
+        self._pdf_filename.setText(
+            settings.get("pdf_filename_template") or "{company}_{position}_{date}"
+        )
+        outer.addWidget(self._pdf_filename)
         outer.addSpacing(8)
-        save_btn = primary_btn("Save Settings")
-        save_btn.setSizePolicy(QSizePolicy.Policy.Maximum, QSizePolicy.Policy.Fixed)
-        save_btn.clicked.connect(self._save)
-        outer.addWidget(save_btn)
+        self._save_button(outer)
 
-        self._build_sync_section(outer)
-        outer.addStretch()
+    def _open_templates(self) -> None:
+        nav = getattr(self.window_, "_nav", None)
+        if nav is None:
+            return
+        from ui.ui import NAV_ITEMS
 
-        root = QVBoxLayout(self)
-        root.setContentsMargins(0, 0, 0, 0)
-        root.addWidget(scrollable(inner))
+        nav.setCurrentRow(next(i for i, (_, k) in enumerate(NAV_ITEMS) if k == "templates"))
+
+    # ── online checker / about (files on this computer) ───────────────
+
+    def _build_online_tab(self, outer: QVBoxLayout, _settings: dict) -> None:
+        self.online_settings = OnlineSettings()
+        outer.addWidget(self.online_settings)
+
+    def _build_about_tab(self, outer: QVBoxLayout, _settings: dict) -> None:
+        outer.addWidget(QLabel(f"ResumeGen · app / database version {version_str(APP_VERSION)}"))
+        outer.addSpacing(4)
+        outer.addWidget(hline())
+        outer.addWidget(QLabel("Where your data is stored"))
+        rows = (
+            ("Database (library, applications, templates, Templates + Generator settings)",
+             str(getattr(self.db, "db_path", "?")), "synced when Sync is on"),
+            ("Sync settings, identity token", str(SYNC_CONFIG_PATH), "this computer only"),
+            ("Online checker settings, provider API keys", str(ONLINE_CONFIG_PATH),
+             "this computer only, readable by you only; keys go only to their provider"),
+        )
+        for label, path, scope in rows:
+            outer.addWidget(QLabel(label))
+            value = _grey(f"{path}  ·  {scope}")
+            value.setTextInteractionFlags(Qt.TextInteractionFlag.TextSelectableByMouse)
+            outer.addWidget(value)
 
     # ── sync ──────────────────────────────────────────────────────────
 
-    def _build_sync_section(self, outer: QVBoxLayout):
+    def _build_sync_tab(self, outer: QVBoxLayout, _settings: dict) -> None:
         """Sync config is stored OUTSIDE the database (SyncConfig), so it is
         edited here directly rather than through db.save_settings()."""
         # share the engine's live config object when available so changes here
@@ -246,8 +301,6 @@ class SettingsView(QWidget):
         engine = getattr(self.window_, "engine", None)
         self._sync_cfg: SyncConfig = engine.cfg if engine else SyncConfig.load()
 
-        outer.addSpacing(4)
-        outer.addWidget(hline())
         outer.addWidget(section_title("Sync"))
 
         info = QLabel(

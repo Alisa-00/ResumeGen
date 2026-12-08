@@ -1,0 +1,4 @@
+{"about": "Justified, hyphenated text in a narrow column.",
+ "patch": {"main.typ": [["#set par(leading: 0pt, spacing: 0pt, justify: false)", "#set par(leading: 0pt, spacing: 0pt, justify: true)\n#set text(hyphenate: true, lang: \"en\")\n#set page(margin: (left: 8mm, right: 110mm))"]]},
+ "expect": ["hyphenation"],
+ "also": ["parsed-jobs"]}

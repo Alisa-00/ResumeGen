@@ -341,6 +341,8 @@ Setup and isolation (local DB, sync config, server snapshots): see
 ```bash
 uv run python tests/test_ats.py               # rules, report, offline guard (no Qt)
 uv run python tests/test_ats_pdf.py           # checker on rendered PDFs (QtPdf, offscreen)
+uv run python tests/test_pdf_reader.py        # the checker's PDF reader (no Qt)
+uv run python tests/test_ats_corpus.py --table # crafted bad templates, all tiers: recall, precision
 uv run python tests/test_template_editor.py   # template editor (offscreen)
 QT_QPA_PLATFORM=offscreen uv run python tools/bench_preview.py --typing --interval 125 50 --chars 40
 ```
@@ -350,7 +352,7 @@ QT_QPA_PLATFORM=offscreen uv run python tools/bench_preview.py --typing --interv
 | Live preview latest-wins; statuses | `test_preview_scheduling.py` (incl. preview before report, stale reports dropped, one final report while typing fast) |
 | Check doesn't delay the paint; budgets | `tools/bench_preview.py --typing` (`paint`, loop lag, `ats` stage) |
 | Deferred save, Download, section controls, Refresh, clone | `test_preview_scheduling.py`, `test_entry_points.py`, `test_clone.py` |
-| Built-in template unchanged with default options | byte comparison during the split (metadata masked); `test_pdf_correctness.py`, `test_resume_doc_parity.py` |
+| Built-in template unchanged with default options | `test_pdf_correctness.py::test_default_pdf_is_byte_identical` (masked hashes vs `tests/golden/default-pdf.json`, equal to the pre-extension `b070045` output), `test_resume_doc_parity.py` |
 | US Letter / non-default layout keep order, links, margins; labels literal | `test_pdf_correctness.py::test_layout_*` |
 | Old template rows (NULL layout / files), snapshot precedence, Settings combo | `test_resume_doc.py` (template style tests), `test_template_editor.py::test_settings_lists_templates_saved_here` |
 | 1.0 documents: no diff, no Refresh conflict; clone verbatim | `test_resume_doc.py::test_1_0_doc_loads_without_diff_or_conflict`, `::test_clone_copies_template_style_verbatim` |
@@ -358,6 +360,10 @@ QT_QPA_PLATFORM=offscreen uv run python tools/bench_preview.py --typing --interv
 | Bar / panel / Show; template picker; reopen; Refresh tracks the pick | `test_entry_points.py::test_ats_*`, `::test_template_picker*` |
 | Template editor: layout, source, errors, package import, save, prompts | `test_template_editor.py` |
 | No network | `test_ats.py` (AST import scan, sockets patched), `test_ats_pdf.py`, `test_template_editor.py` |
+| Settled then deep tier after the fast report, no dimming; an edit stops the deep tier within ms; long resumes skip it | `test_preview_scheduling.py::test_settled_*`, `::test_change_before_settling_*`, `::test_deep_tier_*`, `::test_edit_stops_the_deep_tier`, `::test_long_resumes_skip_the_deep_tier`; `test_ats.py::test_cancellation`, `::test_deep_facts_stop_soon_when_stale`; `tools/bench_preview.py --typing --pause 470` |
+| Extended rules: each found, none on the built-in template | `test_ats.py` (per rule), `test_ats_corpus.py` (crafted templates in every tier incl. deep; no finding outside `expect` + `also`; the default in 5 layouts, and sample / typical / large in every date format) |
+| PDF reader on Typst output and damaged input | `test_pdf_reader.py`, `test_matrix.py` (`pdf.read_pdf`, `ats.simparse.parse`, `ats.check(settled)`) |
+| Settled tier budget | `tools/bench_preview.py` (`settled` stage: 60 / 90 ms) |
 
 ### Manual — `uv run python main.py`, on a COPY of a real database
 
@@ -385,6 +391,108 @@ QT_QPA_PLATFORM=offscreen uv run python tools/bench_preview.py --typing --interv
 7. **Perf:** type quickly in a bullet. The preview stays as responsive as
    before (§5.5 numbers in `docs/perf/preview-baseline.md`), and the bar
    settles on the final state.
+8. **Settled tier:** stop typing. About half a second later the report may
+   gain findings from the PDF itself (Details), without the bar dimming.
+   With the default template there are none.
+9. **Hidden text:** in a customized source, add
+   `#text(fill: white)[kubernetes terraform]` before the section loop. After
+   the pause the bar is amber with `hidden-text`.
+10. **Sidebar:** step 4's grid also gives `columns` and `section-order`
+    after the pause.
+11. **Deep tier:** stop typing on the built-in template: about 0.2 s after
+    the settled findings, the deep tier adds nothing. Type again right after
+    a pause: typing stays smooth. On a resume of 3+ pages the deep tier
+    doesn't run (no `template-robustness` / `text-as-graphics` checks).
 
 #### Results
 - Not run yet.
+
+## 10. Online ATS checks (docs/plans/ats-online.md)
+
+### Automated
+
+```bash
+uv run python tests/test_anonymize.py           # anonymizer, free-text PII, outgoing copy
+uv run python tests/test_ats_online.py       # config, strategies, leak scan, transport (loopback only)
+uv run python tests/test_ats_online_ui.py    # editor button, review / send gate, settings (offscreen)
+uv run python tests/test_matrix.py --quiet   # ats_online.* rows
+uv run python tests/test_matrix_ui.py --quiet # "online check: review and send" rows
+```
+
+| Guarantee (plan §9) | Covered by |
+|---|---|
+| Only `sync/client.py` and `ats_online/transport.py` import network modules | `test_ats_online.py::test_only_the_allowed_modules_import_network_modules` (repo-wide AST scan; `tools/fake_ats_server.py` is test-only) |
+| `ats_online/` except `transport.py` is offline; transport loaded only at Send | `test_ats.py::test_no_network_imports` (`OFFLINE_PATHS`), `test_ats_online.py::test_transport_is_imported_by_the_dialog_only_at_send`, `test_ats_online_ui.py::test_nothing_sent_before_send_and_sent_equals_reviewed` (`sys.modules`) |
+| Off by default; no file written on load | `test_ats_online.py::test_config_defaults_and_never_written_on_load`, `test_ats_online_ui.py::test_button_hidden_by_default` |
+| One call per provider, no redirect, https only, size cap, timeout | `test_ats_online.py::test_transport_*` (127.0.0.1 server counting connections; non-loopback cases with sockets patched to raise) |
+| Nothing sent before confirmation; declined confirmation sends nothing | `test_ats_online_ui.py::test_nothing_sent_before_send_*`, `::test_declined_confirmation_sends_nothing` |
+| What is sent is what was shown | the same test (recorded objects are the reviewed ones), `test_ats_online.py::test_affinda_builtin_end_to_end_loopback`, `test_ats_online_ui.py::test_end_to_end_loopback` (server bytes == reviewed body) |
+| No original value in outgoing data | `test_ats_online.py::test_leak_scan_clean_on_real_resumes` (sample / typical / large, two seeds), `test_anonymize.py::test_typical_has_no_original_left` |
+| Leaks block Send until fixed or acknowledged; edits clear the tick | `test_ats_online_ui.py::test_unacknowledged_leak_blocks_send`, `::test_edit_clears_the_tick_and_rebuilds` |
+| The resume is never modified | `test_ats_online_ui.py` (`main` JSON equal before / after), `test_anonymize.py::test_anonymize_sample` |
+| Free text: own values everywhere; patterns and suggestions only in the summary | `test_anonymize.py::test_summary_repeated_mentions` (a name, phone, city / country, email, URL, handle, each twice; own and someone else's), `::test_free_text_personal_values`, `test_ats_online_ui.py::test_anonymize_suggested_word` |
+| Eden AI: three calls to its host, only the upload carries the PDF, delete after a failed parse | `test_ats_online.py::test_edenai_*`, `::test_calls_stay_on_the_provider_host`, `test_ats_online_ui.py::test_edenai_in_the_dialog_loopback` |
+| Template editor: the sample with the edited template; the library's values are leak-scan needles | `test_ats_online_ui.py::test_template_editor_online_check`, `test_anonymize.py::test_sample_sent_as_typed_with_library_needles` |
+
+Full manual checklist, with a safe test sandbox (a copy of your database,
+sync off, real files never written): `docs/manual-checklist-online-ats.md`
+(`tools/test_sandbox.py`, tested by `tests/test_test_sandbox.py`).
+
+### Manual: `uv run python main.py`, on a COPY of a real database
+
+This sends the ANONYMIZED copy you review to Affinda and / or Eden AI (your
+accounts). There
+are no custom providers: the only way to check online is a built-in one.
+
+1. With online checks off, no "Check online…" button appears in the resume
+   editor, and `~/.resumegen_ats_online.json` does not exist.
+2. Settings → Online checker: enable, tick *Use Affinda*, region + API key,
+   Save. Reopen a resume: the button appears.
+3. Check online → Next: the review page shows a PDF that looks like the real
+   one (same sections, similar line breaks, same page count) with stand-in
+   names, places and employers; dates and skills as typed. Nothing has been
+   sent yet.
+4. Put a client's name in the summary (before opening the check): it is
+   amber with a "Anonymize" button; press it. The same name in a bullet is
+   not suggested (select it instead). Select part of a two-word phrase in
+   another field: "Anonymize selection" (and the right-click entry) replace
+   the whole words in every field, same length and capitals. Type your own surname into a field on
+   the review page: the leak scan lists it in red and Send stays disabled
+   until you fix it or tick "Not private, send anyway".
+5. Tick "I reviewed what will be sent", press Send, confirm: one request to
+   `resume-parser.<region>.affinda.com`; Eden AI: three to `api.edenai.run`
+   (upload, parse, delete).
+6. Results: the table of what Affinda read next to your real values (✓ / ≈ /
+   ✗), then the findings; "Online: N issues" (or "passed") on the editor
+   button; after an edit it reads "(older version)". Double-click a row or
+   Show on a finding opens the field.
+   (Redirects, timeouts and the one-call limit are covered by the automated
+   transport tests on loopback.)
+7. Template editor: "Check online…" sends the sample resume with the template
+   as edited (see the checklist, §8c).
+
+### Settings tabs and provider accounts (manual, NOT YET RUN)
+
+1. Settings has the tabs Templates, Generator, Sync, Online checker, About.
+   Templates → "Edit templates…" opens the Templates page. Save on Templates
+   and on Generator both save the default template, date format, section
+   order and PDF download settings.
+2. Online checker: tick *Use Affinda* with no API key → Save refuses ("API
+   key is required"). Fill in region and key → saved. Reopen
+   Settings: the fields are filled in, and the status line shows only the
+   key's last 4 characters. `ls -l ~/.resumegen_ats_online.json` →
+   `-rw-------`. The database file does not contain the key
+   (`grep -c <key> <db>` → 0).
+3. Online checker → Anonymizer: set Contact · Location to "Send as typed",
+   Save, open "Check online…": the review shows your real location; the
+   config file has `"field_rules": {"contact": {"location": "keep"}}`.
+   "Restore defaults" + Save removes it.
+4. About shows the three storage locations (database: synced; the two JSON
+   files: this computer only).
+
+### Provider trial with the synthetic sample (docs/ats-online-trial.md)
+
+Automated: `tests/test_ats_online.py` (`test_online_trial_*`, loopback).
+Manual: with your own Eden AI (sandbox key first) and Affinda accounts, follow
+docs/ats-online-trial.md. It needs your approval for each provider (type
+`send`). Then share the `online-trial-*/` folder path.

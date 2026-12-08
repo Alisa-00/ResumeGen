@@ -1,0 +1,3 @@
+{"about": "No document title.",
+ "patch": {"main.typ": [["#set document(title: data.contact.name, author: data.contact.name)\n", ""]]},
+ "expect": ["pdf-metadata"]}

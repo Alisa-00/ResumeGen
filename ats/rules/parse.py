@@ -6,10 +6,11 @@ Scope ``template``: they depend on how the template prints the resume.
 
 from __future__ import annotations
 
+import re
 import unicodedata
 from collections.abc import Iterator
 
-from ats.facts import CheckInput, normalize
+from ats.facts import PREFIX_CHARS, CheckInput, Expected, normalize
 from ats.headings import REQUIRED_HEADINGS, SYNONYMS, kind_for
 from ats.model import Location
 from ats.rules._base import Issue, codepoint, quote, rule
@@ -191,5 +192,148 @@ def images(inp: CheckInput) -> Iterator[Issue]:
         )
 
 
+# ── word damage: hyphenation, glued and split words ─────────────────────
+
+_WORD = re.compile(r"[^\W_]+")
+_LINE_HYPHEN = "\ufffe"  # PDFium: a hyphen that ended a line (the break is dropped)
+MIN_TOKEN = 3
+MAX_WORDS_SHOWN = 3
+
+
+def _tokens(text: str) -> list[str]:
+    return _WORD.findall(normalize(text))
+
+
+@rule("hyphenation", "template", "warn", "Words are not split across lines")
+def hyphenation(inp: CheckInput) -> Iterator[Issue]:
+    if _LINE_HYPHEN not in inp.raw_text:
+        return
+    source = {e.norm for e in inp.expected}
+    split: dict[str, Expected] = {}
+    for m in re.finditer(r"([^\W_]+)\ufffe([^\W_]+)", inp.raw_text):
+        joined, hyphened = normalize(m.group(1) + m.group(2)), normalize(m.group(1) + "-" + m.group(2))
+        whole = next((e for e in inp.expected if joined in e.norm and hyphened not in e.norm), None)
+        if whole is not None and not any(hyphened in t for t in source):
+            split.setdefault(f"{m.group(1)}-{m.group(2)}", whole)
+    if split:
+        words = list(split)
+        shown = ", ".join(f"'{w}'" for w in words[:MAX_WORDS_SHOWN])
+        more = f" and {len(words) - MAX_WORDS_SHOWN} more" if len(words) > MAX_WORDS_SHOWN else ""
+        yield Issue(
+            "Words hyphenated across lines",
+            f"The template splits words at line ends ({shown}{more}).",
+            "Many ATSs keep the hyphen and the break, so a split keyword no longer "
+            "matches a search. Turn hyphenation off (#set text(hyphenate: false)) "
+            "or use left-aligned text instead of justified.",
+            split[words[0]].location,
+        )
+
+
+def _word_damage(inp: CheckInput) -> Iterator[tuple[str, str, Expected]]:
+    """(how, word, expected) for each source word an ATS can't read as a word:
+    "glued" to a neighbour, or "split" by a space."""
+    damage = _WordDamage(inp.text)
+    for expected in inp.expected:
+        tokens = _tokens(expected.text)
+        if len(expected.text) >= PREFIX_CHARS:
+            tokens = tokens[:-1]  # the prefix may end mid-word
+        for token in tokens:
+            how = damage.how(token)
+            if how:
+                yield how, token, expected
+
+
+SUFFIX_CHARS = 24  # word tails indexed for the split check; longer tokens are searched
+
+
+class _WordDamage:
+    """How the extracted text damages a source token, per distinct token.
+
+    A token is word characters only, so it is "glued" only inside one
+    extracted word (searched among the distinct words, not the whole text),
+    and "split" only when it starts with the tail of an extracted word."""
+
+    def __init__(self, text: str):
+        self._text = text
+        self._words = set(_WORD.findall(text))
+        self._haystack = "\n".join(self._words)
+        self._tails = {w[-k:] for w in self._words for k in range(1, min(len(w), SUFFIX_CHARS) + 1)}
+        self._squashed: str | None = None
+        self._cache: dict[str, str | None] = {}
+
+    def how(self, token: str) -> str | None:
+        if len(token) < MIN_TOKEN or token in self._words:
+            return None
+        if token not in self._cache:
+            self._cache[token] = self._how(token)
+        return self._cache[token]
+
+    def _how(self, token: str) -> str | None:
+        if token in self._haystack:
+            return "glued"
+        if len(token) <= SUFFIX_CHARS and \
+                not any(token[:k] in self._tails for k in range(1, len(token))):
+            return None
+        if self._squashed is None:
+            self._squashed = re.sub(r"\s+", "", self._text)
+        return "split" if token in self._squashed else None
+
+
+@rule("word-boundaries", "template", "warn", "Words are separated")
+def word_boundaries(inp: CheckInput) -> Iterator[Issue]:
+    if not extractable(inp):
+        return
+    seen: set[Location] = set()
+    for how, token, expected in _word_damage(inp):
+        if expected.location in seen:
+            continue
+        seen.add(expected.location)
+        if how == "glued":
+            context = next((w for w in _WORD.findall(inp.text) if token in w), token)
+            message = (f"'{quote(token)}' is read glued to the next or previous word "
+                       f"('{quote(context)}').")
+        else:
+            message = f"'{quote(token)}' is read split into pieces by spaces."
+        yield Issue(
+            "Words run together" if how == "glued" else "Words split apart",
+            message,
+            "The template places text without a space between pieces (or spaces "
+            "letters out), so an ATS reads different words. Put a real space "
+            "between fields, and avoid letter-spacing and placed text.",
+            expected.location,
+        )
+
+
+# ── section placement (compiler probe) ───────────────────────────────────
+
+SAME_LINE_PT = 2.0
+
+
+@rule("section-order", "template", "warn", "Sections follow each other down the page")
+def section_order(inp: CheckInput) -> Iterator[Issue]:
+    marks = inp.typst.sections
+    if len(marks) < 2:
+        return  # a template without markers: nothing known
+    by_position = sorted(marks, key=lambda m: (m.page, round(m.y / SAME_LINE_PT), m.x))
+    for before, mark in zip(marks, marks[1:], strict=False):
+        beside = mark.page == before.page and abs(mark.y - before.y) <= SAME_LINE_PT
+        if beside or by_position.index(mark) < by_position.index(before):
+            where = "beside" if beside else "above"
+            first, second = _section_name(before.kind), _section_name(mark.kind)
+            yield Issue(
+                "Sections side by side",
+                f"{second} starts {where} {first} on the page, although it comes after it.",
+                "ATSs that read the page top to bottom, left to right mix the two "
+                "sections up. Stack sections in one column, in order.",
+                Location(mark.kind),
+            )
+            return
+
+
+def _section_name(kind: str) -> str:
+    return HEADING_KINDS.get(kind, ("", kind.title()))[1]
+
+
 RULES = [text_extractable, content_roundtrip, reading_order, glyph_mapping, ligatures,
-         standard_headings, headings_tagged, images]
+         standard_headings, headings_tagged, images, hyphenation, word_boundaries,
+         section_order]

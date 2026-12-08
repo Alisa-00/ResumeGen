@@ -47,11 +47,13 @@ ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(ROOT))
 
 import ats  # noqa: E402
+from ats import simparse  # noqa: E402
+from ats.rules._pdf import lines as _lines  # noqa: E402
 from db.database import Database  # noqa: E402
 from db.migrations.m1_resume_doc import MigrationBlocked  # noqa: E402
 from perf import trace  # noqa: E402
 from resume import doc as rd  # noqa: E402
-from resume.render import render_main, view_model  # noqa: E402
+from resume.render import render_full, render_main, view_model  # noqa: E402
 from resume.sample import sample_main  # noqa: E402
 from resume.sections import REGISTRY, diff, reset  # noqa: E402
 from resume.sections import contact as s_contact  # noqa: E402
@@ -69,6 +71,7 @@ from version import (  # noqa: E402
     is_compatible,
     version_str,
 )
+from pdf.read import MAX_PAGES, PdfReadError, read_pdf  # noqa: E402
 from pdf.typst_engine import LAYOUT_DEFAULTS, layout_view, render_pdf, style_view  # noqa: E402
 from templates.files import MAX_FILE_BYTES, MAX_FILES, check_offline, validate_files  # noqa: E402
 
@@ -2591,6 +2594,138 @@ def _():
     check(not report.passed, "content missing from the text was not reported")
 
 
+# ── ATS checker, extended (docs/plans/ats-checker-extended.md) ───────────
+
+_SAMPLE_PDF: list[bytes] = []
+
+
+def _sample_pdf() -> bytes:
+    if not _SAMPLE_PDF:
+        _SAMPLE_PDF.append(render_full(json.dumps(sample_main())).pdf)
+    return _SAMPLE_PDF[0]
+
+
+@case("pdf.read_pdf", "happy", "the sample's PDF: every page, run, font and link")
+def _():
+    doc = read_pdf(_sample_pdf())
+    check(len(doc.pages) == 1 and doc.unsupported == () and doc.tagged, f"{doc.unsupported}")
+    check(any(r.text == "ALEX EXAMPLE" for r in doc.runs), "name not read")
+
+
+@case("pdf.read_pdf", "zero", "empty bytes: PdfReadError")
+def _():
+    rejects(lambda: read_pdf(b""), (PdfReadError,))
+
+
+na("pdf.read_pdf", "null", "code-only input: bytes come from the renderer")
+
+
+@case("pdf.read_pdf", "min", "a truncated header / 1 byte: PdfReadError")
+def _():
+    rejects(lambda: read_pdf(b"%"), (PdfReadError,))
+    rejects(lambda: read_pdf(_sample_pdf()[:64]), (PdfReadError,))
+
+
+@case("pdf.read_pdf", "max", "a 60-page PDF: capped at MAX_PAGES, flagged, under 5 s")
+def _():
+    main = sample_main()
+    job = rd.find_section(main, "experience")["items"][0]
+    job["bullets"] = [{"uid": f"b{i}", "origin_id": None, "text": f"Bullet {i} " + "w " * 40}
+                      for i in range(3000)]
+    pdf = render_full(json.dumps(main)).pdf
+    doc = timed(lambda: read_pdf(pdf), 5)
+    check(len(doc.pages) <= MAX_PAGES and any(u.startswith("pages") for u in doc.unsupported),
+          f"{len(doc.pages)} pages, {doc.unsupported}")
+
+
+@case("ats.simparse.parse", "happy", "the sample's text: name, email, 2 jobs")
+def _():
+    text = "\n".join(e.text for e in ats.required_strings(view_model(sample_main()),
+                                                          sample_main()))
+    parsed = simparse.parse("ALEX EXAMPLE\nalex@example.com\nEXPERIENCE\n"
+                            "Engineer | Co Mar 2022 – Present\n• Did things\n"
+                            "Dev | Lab Sep 2018 – Feb 2022\n" + text)
+    check(parsed.name == "ALEX EXAMPLE" and parsed.email == "alex@example.com", f"{parsed}")
+    check(len(parsed.jobs) >= 2, f"{parsed.jobs}")
+
+
+@case("ats.simparse.parse", "zero", "empty text: an empty ParsedResume")
+def _():
+    parsed = simparse.parse("")
+    check(parsed.name is None and parsed.jobs == () and parsed.skills == (), f"{parsed}")
+
+
+na("ats.simparse.parse", "null", "code-only input: the text comes from the extractor")
+
+
+@case("ats.simparse.parse", "min", "1-char text, a lone dash, a lone date")
+def _():
+    for text in ("a", "-", "2020", "– Present"):
+        simparse.parse(text)
+
+
+@case("ats.simparse.parse", "max", "100k-char lines, 5000 date lines: under 5 s")
+def _():
+    text = LONG + "\n" + "\n".join(f"Job {i} Mar 2020 – Present" for i in range(5000))
+    parsed = timed(lambda: simparse.parse(text), 5)
+    check(len(parsed.jobs) <= 5000, f"{len(parsed.jobs)} jobs")
+
+
+@case("ats.check(settled)", "happy", "the sample, read back: no finding")
+def _():
+    rendered = render_full(json.dumps(sample_main()))
+    doc = read_pdf(rendered.pdf)
+    pages = tuple("\n".join("".join(r.text for r in line) for line in _lines(p.runs))
+                  for p in doc.pages)
+    inp = ats.CheckInput(rendered.main, rendered.view, ats.PdfFacts(pages), rendered.typst,
+                         doc=doc)
+    report = ats.check(inp, "settled")
+    check(not any(f.rule_id == ats.CHECKER_ERROR for f in report.findings),
+          f"{report.to_json()['findings'][:2]}")
+
+
+@case("ats.check(settled)", "zero", "no doc, empty main: the PDF rules skip")
+def _():
+    report = ats.check(_ats_input({}), "settled")
+    check(not any(f.rule_id == ats.CHECKER_ERROR for f in report.findings), "a rule crashed")
+
+
+@case("ats.check(settled)", "null", "every main field None: a report, no crash")
+def _():
+    main = sample_main()
+    for section in main["sections"]:
+        for node in [section.get("data") or {}, *(section.get("items") or [])]:
+            for key in list(node):
+                if key not in ("uid", "websites", "bullets"):
+                    node[key] = None
+    report = ats.check(_ats_input(main, ("x",)), "settled")
+    check(not any(f.rule_id == ats.CHECKER_ERROR for f in report.findings),
+          f"{[f.message for f in report.findings if f.rule_id == ats.CHECKER_ERROR]}")
+
+
+@case("ats.check(settled)", "min", "1-char strings, 1-char page")
+def _():
+    main = sample_main()
+    for section in main["sections"]:
+        for node in [section.get("data") or {}, *(section.get("items") or [])]:
+            for key, value in list(node.items()):
+                if isinstance(value, str) and key != "uid":
+                    node[key] = "1"
+    report = ats.check(_ats_input(main, ("a",)), "settled")
+    check(not any(f.rule_id == ats.CHECKER_ERROR for f in report.findings), "a rule crashed")
+
+
+@case("ats.check(settled)", "max", "1000 bullets, 50 pages of words: under 5 s")
+def _():
+    main = sample_main()
+    job = rd.find_section(main, "experience")["items"][0]
+    job["bullets"] = [{"uid": f"b{i}", "origin_id": None, "text": f"Bullet {i} " + "w" * 50}
+                      for i in range(1000)]
+    pages = tuple(LONG_WORDS for _ in range(50))
+    report = timed(lambda: ats.check(_ats_input(main, pages), "settled"), 5)
+    check(not any(f.rule_id == ats.CHECKER_ERROR for f in report.findings), "a rule crashed")
+
+
 # ── templates (1.1): layout options, files, template style ───────────────
 
 _LAYOUT = {"paper": "us-letter", "heading_labels": {"experience": "Work"}, "bullet": "–"}
@@ -2883,6 +3018,296 @@ def _():
     rid = db.upsert_template(LONG, "Arial", 11, 8, 8, 8, 8, 2, 5)
     rd.use_template(doc, db, rid)
     check(doc["main"]["style"]["template_name"] == LONG, "name truncated")
+
+
+# ── online ATS checks (docs/plans/ats-online.md), Qt-free parts ──────────
+
+def _online_main(**contact) -> dict:
+    main = sample_main()
+    rd.find_section(main, "contact")["data"].update(contact)
+    return main
+
+
+@case("ats_online.anonymize", "happy", "sample: personal values replaced, job titles kept")
+def _():
+    import random
+    from ats_online.anonymize import anonymize
+    g = anonymize(sample_main(), rng=random.Random(1))
+    out = json.dumps(g.main)
+    assert "Alex" not in out and "alex@example.com" not in out and "Senior Software" in out
+
+
+@case("ats_online.anonymize", "zero", "no sections, empty strings, empty keyword library")
+def _():
+    from ats_online.anonymize import anonymize
+    assert anonymize({"sections": []}).main == {"sections": []}
+    g = anonymize(_online_main(name="", email="", phone="", location=""), keyword_library=[])
+    assert rd.find_section(g.main, "contact")["data"]["name"] == ""
+
+
+@case("ats_online.anonymize", "null", "None sections / items / fields (damaged document)")
+def _():
+    from ats_online.anonymize import anonymize
+    anonymize({"sections": None})
+    main = _online_main(name=None, email=None, websites=None)
+    rd.find_section(main, "experience")["items"] = None
+    rd.find_section(main, "summary")["data"] = None
+    g = anonymize(main)
+    assert rd.find_section(g.main, "contact")["data"]["name"] is None
+
+
+@case("ats_online.anonymize", "min", "1-char values, a 1-char email and phone")
+def _():
+    from ats_online.anonymize import anonymize
+    g = anonymize(_online_main(name="A", email="a@b.c", phone="1", location="X"))
+    assert len(rd.find_section(g.main, "contact")["data"]["email"]) == 5
+
+
+@case("ats_online.anonymize", "max", "100k-char bullet, 1000 bullets: under the render budget")
+def _():
+    from ats_online.anonymize import anonymize
+    main = sample_main()
+    item = rd.find_section(main, "experience")["items"][0]
+    item["bullets"] = [{"uid": str(i), "origin_id": None, "text": f"Shipped thing {i} at "
+                        f"Example Corp in 2019."} for i in range(1000)]
+    item["bullets"][0]["text"] = "Word Example Corp 2020 " * 4400
+    g = timed(lambda: anonymize(main))
+    assert "Example Corp" not in json.dumps(g.main)
+
+
+def _needles():
+    import random
+    from ats_online import leak
+    from ats_online.anonymize import anonymize
+    g = anonymize(sample_main(), rng=random.Random(2))
+    return leak, g, leak.needles(g)
+
+
+@case("ats_online.leak.scan", "happy", "anonymized sample PDF clean; the real name is found")
+def _():
+    leak, g, found = _needles()  # noqa: F841
+    pdf = render_full(json.dumps(g.main)).pdf
+    assert leak.scan(found, pdf=pdf, text="") == []
+    assert leak.scan(found, pdf=pdf, text="by Alex Example")
+
+
+@case("ats_online.leak.scan", "zero", "no needles, empty PDF and text: no hits")
+def _():
+    from ats_online import leak
+    assert leak.scan([], pdf=b"", text="") == []
+
+
+na("ats_online.leak.scan", "null", "code-only input: the dialog passes bytes and str")
+
+
+@case("ats_online.leak.scan", "min", "a needle under 3 chars is not searched; 1-byte PDF")
+def _():
+    from ats_online import leak
+    from ats_online.anonymize import anonymize
+    g = anonymize(_online_main(name="Al Bo"))
+    found = leak.needles(g)
+    assert not any(n.text in ("Al", "Bo") for n in found)
+    assert leak.scan(found, pdf=b"%", text="Al and Bo") == []
+    assert leak.scan(found, pdf=b"%", text="Al Bo"), "the full name is 5 chars: searched"
+
+
+@case("ats_online.leak.scan", "max", "2 MB text and a 5 MB PDF-like blob: under the budget")
+def _():
+    leak, _g, found = _needles()
+    timed(lambda: leak.scan(found, pdf=b"stream\n" + b"\x00A" * 2_500_000 + b"endstream",
+                            text="lorem ipsum " * 170_000))
+
+
+def _cfg_path() -> Path:
+    return Path(tempfile.mkdtemp(prefix="resumegen-online-cfg-")) / "online.json"
+
+
+_AFFINDA_ACCOUNT = {"enabled": True, "region": "api.eu1.affinda.com",
+                    "api_key": "aff-secret-0123456789"}
+
+
+@case("ats_online.OnlineConfig.load", "happy", "save then load gives the same settings")
+def _():
+    from ats_online.config import OnlineConfig
+    path = _cfg_path()
+    cfg = OnlineConfig(True, ["affinda"], {"affinda": dict(_AFFINDA_ACCOUNT)})
+    cfg.save(path)
+    assert OnlineConfig.load(path) == cfg and cfg.is_active()
+
+
+@case("ats_online.OnlineConfig.load", "zero", "missing and empty files: defaults, not written")
+def _():
+    from ats_online.config import OnlineConfig
+    path = _cfg_path()
+    assert OnlineConfig.load(path) == OnlineConfig() and not path.exists()
+    path.write_text("")
+    assert OnlineConfig.load(path) == OnlineConfig()
+
+
+@case("ats_online.OnlineConfig.load", "null", "JSON nulls everywhere: defaults")
+def _():
+    from ats_online.config import OnlineConfig
+    path = _cfg_path()
+    path.write_text('{"enabled": null, "accounts": {"affinda": null, "edenai": {"api_key": null}}, '
+                    '"providers": [null], "last_selection": null}')
+    cfg = OnlineConfig.load(path)
+    assert not cfg.enabled and cfg.enabled_providers() == [] and cfg.last_selection == []
+
+
+@case("ats_online.OnlineConfig.load", "min", "a 1-char API key")
+def _():
+    from ats_online.config import OnlineConfig
+    path = _cfg_path()
+    OnlineConfig(True, [], {"affinda": dict(_AFFINDA_ACCOUNT, api_key="k")}).save(path)
+    assert OnlineConfig.load(path).provider("affinda").api_key == "k"
+
+
+@case("ats_online.OnlineConfig.load", "max", "1000 old custom providers, 100k-char key: fast")
+def _():
+    from ats_online.config import OnlineConfig
+    path = _cfg_path()
+    old = [{"id": f"p{i}", "name": f"P{i}", "url": "https://ats.invalid/"} for i in range(1000)]
+    path.write_text(json.dumps({"enabled": True, "providers": old, "accounts": {
+        "affinda": dict(_AFFINDA_ACCOUNT, api_key="k" * 100_000)}}))
+    cfg = timed(lambda: OnlineConfig.load(path), 5.0)
+    assert [p.id for p in cfg.enabled_providers()] == ["affinda"]
+
+
+def _affinda_body(**data) -> dict:
+    return {"data": data}
+
+
+@case("ats_online.affinda.read", "happy", "the sample as Affinda reads it")
+def _():
+    from ats.truth import truth_from
+    from ats_online.providers import affinda
+    from tools.fake_ats_server import affinda_parser_body
+    main = sample_main()
+    parsed = affinda.read(affinda_parser_body(truth_from(view_model(main), main)))
+    assert parsed.name == "Alex Example" and len(parsed.jobs) == 2 and parsed.skills
+
+
+@case("ats_online.affinda.read", "zero", "no data, empty data: ValueError (no finding)")
+def _():
+    from ats_online.providers import affinda
+    for body in ({}, {"data": {}}, [], ""):
+        rejects(lambda b=body: affinda.read(b), (ValueError,))
+
+
+@case("ats_online.affinda.read", "null", "JSON null fields: read as missing")
+def _():
+    from ats_online.providers import affinda
+    parsed = affinda.read(_affinda_body(name=None, emails=None, phoneNumbers=None,
+                                        workExperience=None, skills=None, education=None,
+                                        person=None, contact=None, x=1))
+    assert parsed.name is None and parsed.jobs == () and parsed.skills == ()
+
+
+@case("ats_online.affinda.read", "min", "one job with only a title, one 1-char skill")
+def _():
+    from ats_online.providers import affinda
+    parsed = affinda.read(_affinda_body(workExperience=[{"jobTitle": "X"}],
+                                        skills=[{"name": "C"}]))
+    assert parsed.jobs[0].title == "X" and parsed.jobs[0].start is None
+    assert parsed.skills == ("C",)
+
+
+@case("ats_online.affinda.read", "max", "10k jobs, 10k skills, 100k-char texts: under 5 s")
+def _():
+    from ats_online.providers import affinda
+    jobs = [{"jobTitle": "T" * 100_000, "organization": "O", "dateRange": {
+        "start": {"date": "2020-01-01", "precision": "month"}}}] * 10_000
+    body = _affinda_body(workExperience=jobs, skills=[{"name": f"S{i}"} for i in range(10_000)])
+    parsed = timed(lambda: affinda.read(body), 5.0)
+    assert len(parsed.jobs) == 10_000 and len(parsed.skills) == 10_000
+
+
+def _eden_body(**extracted) -> dict:
+    return {"status": "success", "error": None, "output": {"extracted_data": extracted}}
+
+
+@case("ats_online.edenai.read", "happy", "the sample as Eden AI reads it")
+def _():
+    from ats.truth import truth_from
+    from ats_online.providers import edenai
+    from tools.fake_ats_server import edenai_parser_body
+    main = sample_main()
+    parsed = edenai.read(edenai_parser_body(truth_from(view_model(main), main)))
+    assert parsed.name == "Alex Example" and len(parsed.jobs) == 2 and parsed.skills
+    assert [j.ongoing for j in parsed.jobs] == [True, False]
+
+
+@case("ats_online.edenai.read", "zero", "no output, a failed parse: ValueError (no finding)")
+def _():
+    from ats_online.providers import edenai
+    for body in ({}, _eden_body(), {"status": "fail", "error": "x"}, {"detail": "no credit"},
+                 [], ""):
+        rejects(lambda b=body: edenai.read(b), (ValueError,))
+
+
+@case("ats_online.edenai.read", "null", "JSON null fields: read as missing")
+def _():
+    from ats_online.providers import edenai
+    parsed = edenai.read(_eden_body(personal_infos=None, work_experience=None, skills=None,
+                                    education=None, x=1))
+    assert parsed.name is None and parsed.jobs == () and parsed.skills == ()
+
+
+@case("ats_online.edenai.read", "min", "one job with only a title, one 1-char skill")
+def _():
+    from ats_online.providers import edenai
+    parsed = edenai.read(_eden_body(work_experience={"entries": [{"title": "X"}]},
+                                    skills=[{"name": "C"}]))
+    assert parsed.jobs[0].title == "X" and parsed.jobs[0].start is None
+    assert not parsed.jobs[0].ongoing and parsed.skills == ("C",)
+
+
+@case("ats_online.edenai.read", "max", "10k jobs, 10k skills, 100k-char texts: under 5 s")
+def _():
+    from ats_online.providers import edenai
+    jobs = [{"title": "T" * 100_000, "company": "O", "start_date": "2020-01-01",
+             "end_date": "Present"}] * 10_000
+    body = _eden_body(work_experience={"entries": jobs},
+                      skills=[{"name": f"S{i}"} for i in range(10_000)])
+    parsed = timed(lambda: edenai.read(body), 5.0)
+    assert len(parsed.jobs) == 10_000 and len(parsed.skills) == 10_000
+
+
+@case("ats_online.deanonymize_text", "happy", "stand-in name mapped back, date as sent")
+def _():
+    import random
+    from ats_online.deanonymize import deanonymize_text
+    from ats_online.anonymize import anonymize
+    g = anonymize(sample_main(), rng=random.Random(3))
+    name = rd.find_section(g.main, "contact")["data"]["name"]
+    start = rd.find_section(g.main, "experience")["items"][0]["start_date"][:7]
+    assert deanonymize_text(f"{name} since {start}", g) == "Alex Example since 2022-03"
+
+
+@case("ats_online.deanonymize_text", "zero", "empty text")
+def _():
+    from ats_online.deanonymize import deanonymize_text
+    from ats_online.anonymize import anonymize
+    assert deanonymize_text("", anonymize({"sections": []})) == ""
+
+
+na("ats_online.deanonymize_text", "null", "code-only input: provider text is made a str")
+
+
+@case("ats_online.deanonymize_text", "min", "1-char text and a lone year")
+def _():
+    from ats_online.deanonymize import deanonymize_text
+    from ats_online.anonymize import anonymize
+    g = anonymize(sample_main())
+    assert deanonymize_text("a", g) == "a" and deanonymize_text("2001", g) == "2001"
+
+
+@case("ats_online.deanonymize_text", "max", "100k-char text: under the budget")
+def _():
+    from ats_online.deanonymize import deanonymize_text
+    from ats_online.anonymize import anonymize
+    g = anonymize(sample_main())
+    assert len(timed(lambda: deanonymize_text("Word 2019, " * 9100, g), 5.0)) > 90_000
 
 
 # ── runner ───────────────────────────────────────────────────────────────

@@ -1,0 +1,3 @@
+{"about": "The employer placed right after the job title, without a space.",
+ "patch": {"sections.typ": [["          [ ]\n          divider\n          h(4pt)\n          weblink(job.org_url, job.org, colored: false)", "          weblink(job.org_url, job.org, colored: false)"]]},
+ "expect": ["word-boundaries"]}

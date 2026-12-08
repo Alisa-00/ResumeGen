@@ -998,6 +998,105 @@ def _():
     step.close()
 
 
+# ── online ATS check (docs/plans/ats-online.md): review, never sent here ──
+
+def _online_config() -> None:
+    """Online checks on with a ready Affinda account (requests never sent here)."""
+    from ats_online.config import OnlineConfig
+    OnlineConfig(True, [], {"affinda": {"enabled": True, "region": "api.eu1.affinda.com",
+                                        "api_key": "aff-secret-0123456789"}}).save()
+
+
+def _online_review(step, edit=None):
+    """Open the dialog and wait for the review; ``send`` only records."""
+    from ats_online.strategies import HttpResponse
+    from tools.fake_ats_server import affinda_parser_body
+    _online_config()
+    sent = []
+    holder = []
+
+    def send(request):
+        sent.append(request)
+        body = affinda_parser_body(holder[0].review.payload.truth)
+        return HttpResponse(200, (), json.dumps(body).encode())
+
+    dlg = step.open_online_check(send=send, confirm=lambda *_a: True)
+    holder.append(dlg)
+    dlg.start_review()
+    if edit is not None:
+        check(_spin(lambda: dlg.review is not None or bool(dlg.review_error)), "no review")
+        edit(dlg)
+    check(_spin(lambda: dlg.review is not None or bool(dlg.review_error)),
+          f"no review: {dlg.send_problems()}")
+    return dlg, sent
+
+
+def _first_bullet_path(dlg):
+    return next(p for p in dlg._rows if "bullets" in p)
+
+
+@case("online check: review and send", "happy", "review, tick, send: one recorded request")
+def _():
+    db, pid = fixture_db()
+    step = _step(db, pid)
+    _settled(step)
+    dlg, sent = _online_review(step)
+    check(dlg.review.hits == (), str(dlg.review.hits))
+    dlg.reviewed.setChecked(True)
+    check(dlg.send() and _spin(lambda: len(dlg.results) == 1), "not sent")
+    check(len(sent) == 1, f"{len(sent)} requests")
+    dlg.close()
+
+
+@case("online check: review and send", "zero", "a field emptied in review: still sendable")
+def _():
+    db, pid = fixture_db()
+    step = _step(db, pid)
+    _settled(step)
+    dlg, sent = _online_review(step, lambda d: d.set_field(_first_bullet_path(d), ""))
+    check(dlg.review is not None, dlg.review_error)
+    dlg.reviewed.setChecked(True)
+    check(dlg.send_problems() == [], str(dlg.send_problems()))
+    dlg.close()
+
+
+@case("online check: review and send", "null", "no provider selected: Next does nothing")
+def _():
+    db, pid = fixture_db()
+    step = _step(db, pid)
+    _online_config()
+    dlg = step.open_online_check(send=lambda r: (_ for _ in ()).throw(AssertionError("sent")))
+    dlg.select([])
+    check(not dlg.next_btn.isEnabled(), "Next enabled with nothing selected")
+    dlg.start_review()
+    check(dlg.page() == "choose" and dlg.outgoing is None, dlg.page())
+    dlg.close()
+
+
+@case("online check: review and send", "min", "a 1-char edit: rebuilt, tick cleared")
+def _():
+    db, pid = fixture_db()
+    step = _step(db, pid)
+    _settled(step)
+    dlg, _sent = _online_review(step)
+    dlg.reviewed.setChecked(True)
+    dlg.set_field(_first_bullet_path(dlg), "x")
+    check(not dlg.reviewed.isChecked() and dlg.review is None, "tick kept after an edit")
+    check(_spin(lambda: dlg.review is not None), "no new review")
+    dlg.close()
+
+
+@case("online check: review and send", "max", "a 100k-char field: reviewed, scanned")
+def _():
+    db, pid = fixture_db()
+    step = _step(db, pid)
+    _settled(step)
+    dlg, _sent = _online_review(step, lambda d: d.set_field(_first_bullet_path(d), LONG))
+    check(dlg.review is not None, dlg.review_error or "no review")
+    check(dlg.review.hits == (), str(dlg.review.hits[:3]))
+    dlg.close()
+
+
 # ── runner ───────────────────────────────────────────────────────────────
 
 

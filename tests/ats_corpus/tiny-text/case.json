@@ -1,0 +1,3 @@
+{"about": "A line of keywords at 4 pt.",
+ "patch": {"main.typ": [["#for key in data.section_order {", "#text(size: 4pt)[Keywords: kubernetes terraform kafka python]\n#for key in data.section_order {"]]},
+ "expect": ["tiny-text"]}

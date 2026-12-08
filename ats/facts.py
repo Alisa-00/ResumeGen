@@ -16,9 +16,10 @@ from collections.abc import Callable, Iterable
 from dataclasses import dataclass, field
 from datetime import date
 from functools import cached_property
-from typing import Literal
+from typing import Any, Literal
 
 from ats.model import Location
+from ats.truth import Truth, truth_from
 
 # ── text normalization ───────────────────────────────────────────────────
 
@@ -54,12 +55,34 @@ class PdfFacts:
 
 
 @dataclass(frozen=True)
+class SectionMark:
+    """Where the compiler placed a section's start (the built-in template's
+    ats-mark, theme.typ): 1-based page, points from the page's top-left."""
+
+    kind: str
+    page: int
+    x: float
+    y: float
+
+
+@dataclass(frozen=True)
 class TypstFacts:
     """What the Typst compile knows (pdf/typst_engine.py)."""
 
     headings: tuple[str, ...] = ()  # heading bodies flattened to text, document order
     image_count: int = 0
     warnings: tuple[str, ...] = ()  # this compile's warning messages
+    sections: tuple[SectionMark, ...] = ()  # section markers, document order (none: unknown)
+
+
+@dataclass(frozen=True)
+class PageRaster:
+    """A rendered page's ink (pdf/raster.py, deep tier)."""
+
+    page: int  # 0-based
+    ink: int  # ink pixels
+    unexplained: int  # ink pixels outside every text / shape / image box
+    region: tuple[float, float, float, float] | None  # points: where that ink is
 
 
 @dataclass(frozen=True)
@@ -85,6 +108,27 @@ class CheckInput:
     typst: TypstFacts
     scope: Literal["all", "template"] = "all"
     today: date = field(default_factory=date.today)  # date-sanity's "now"
+    doc: Any = None  # settled tier: pdf/read.py's PdfDoc (None: not read)
+    deep: Any = None  # deep tier: resume/fixtures.py's DeepFacts
+
+    @cached_property
+    def truth(self) -> Truth:
+        """What a parser should extract (ats/truth.py)."""
+        return truth_from(self.view, self.main)
+
+    @cached_property
+    def parsed(self) -> Any:
+        """What a basic ATS parser reads from the text (ats/simparse.py)."""
+        from ats.simparse import parse
+
+        return parse(self.raw_text)
+
+    @cached_property
+    def comparison(self) -> Any:
+        """``parsed`` against ``truth`` (ats/parsed.py:Comparison)."""
+        from ats.parsed import compare
+
+        return compare(self.parsed, self.truth)
 
     @cached_property
     def raw_text(self) -> str:

@@ -4,7 +4,7 @@ Preview-pipeline benchmark: per-stage latency vs. the real-time budget.
 
   QT_QPA_PLATFORM=offscreen uv run python tools/bench_preview.py \
       [--fixture typical large] [--runs 50] \
-      [--cprofile] [--typing] [--json out.json] [--no-fail]
+      [--cprofile] [--typing [--pause MS]] [--json out.json] [--no-fail]
 
 Modes
   default    Calls resume.render.render_full() N times on a synthetic
@@ -19,6 +19,9 @@ Modes
              breakdown, and UI event-loop lag (GIL stalls → typing stutter).
              The ATS check runs after the preview is delivered, so it is
              reported as its own stage and is not part of keypress → painted.
+  --pause MS With --typing: pause MS ms after every 10 keys. Past SETTLE_MS
+             the settled and deep tiers start, so the next keys land while
+             they run (the deep tier stops at the next variant).
 
 Exits 1 if any budget (docs/perf/preview-baseline.md, Phase 1) is missed,
 unless --no-fail.
@@ -34,6 +37,7 @@ import pstats
 import statistics
 import sys
 import tempfile
+import time
 from collections import defaultdict
 from pathlib import Path
 
@@ -56,6 +60,7 @@ BUDGET_STAGES = {
     "handoff_load": 6,  # worker done -> QPdfDocument loaded
     "paint": 10,
     "ats": 20,  # ats_extract + ats_rules, after the preview (not in keypress -> painted)
+    "settled": 60,  # ats_read + ats_settled_rules, once typing pauses (SETTLE_MS)
 }
 BUDGET_E2E_P95 = 100
 BUDGET_LOOP_LAG_MAX = 16
@@ -134,6 +139,8 @@ def bench_stages(size: str, runs: int, workdir: Path) -> dict:
                 rendered = render_full(main_json)
             with trace.span("ats"):
                 check_rendered(rendered)
+            with trace.span("settled"):  # pdf/read.py + the settled rules, after SETTLE_MS
+                check_rendered(rendered, tier="settled")
     toks = by_token(trace.records())
 
     def stage_rows(tokens: list[int]) -> dict[str, list[float]]:
@@ -147,13 +154,16 @@ def bench_stages(size: str, runs: int, workdir: Path) -> dict:
             rows["ats_extract"].append(dur_ms(ev, "ats_extract"))
             rows["ats_rules"].append(dur_ms(ev, "ats_rules"))
             rows["ats"].append(dur_ms(ev, "ats"))
+            rows["ats_read"].append(dur_ms(ev, "ats_read"))
+            rows["ats_settled_rules"].append(dur_ms(ev, "ats_settled_rules"))
+            rows["settled"].append(dur_ms(ev, "settled"))
         return rows
 
     warm = {k: summarize(v) for k, v in stage_rows(list(range(1, runs + 1))).items()}
     cold = {k: v[0] for k, v in stage_rows([0]).items()}
     checks = {
         stage: (warm[stage]["p95"], budget_for(stage, size))
-        for stage in ("data", "engine", "ats")
+        for stage in ("data", "engine", "ats", "settled")
     }
     return {"fixture": size, "runs": runs,
             "warm": warm, "cold": cold, "checks": checks}
@@ -228,7 +238,11 @@ def _run_loop_until(done, timeout_ms: int, tick=None, tick_ms: int = 20) -> None
     timer.stop()
 
 
-def bench_typing(size: str, chars: int, interval_ms: int, workdir: Path) -> dict:
+PAUSE_EVERY = 10  # --pause: keys typed between two pauses
+
+
+def bench_typing(size: str, chars: int, interval_ms: int, workdir: Path,
+                 pause_ms: int = 0) -> dict:
     from PySide6.QtCore import Qt
     from PySide6.QtTest import QTest
     from PySide6.QtWidgets import QApplication
@@ -266,20 +280,24 @@ def bench_typing(size: str, chars: int, interval_ms: int, workdir: Path) -> dict
     probe = EventLoopLagProbe()
     probe.start()
     typed = [0]
+    resume_at = [0.0]  # --pause: no key before this time.monotonic()
 
     def type_one() -> None:
-        if typed[0] < chars:
+        if typed[0] < chars and time.monotonic() >= resume_at[0]:
             QTest.keyClick(editor, "abcdefghij"[typed[0] % 10],
                            Qt.KeyboardModifier.NoModifier)
             typed[0] += 1
+            if pause_ms and typed[0] % PAUSE_EVERY == 0:
+                resume_at[0] = time.monotonic() + pause_ms / 1000
 
-    _run_loop_until(lambda: typed[0] >= chars, chars * interval_ms * 4,
+    _run_loop_until(lambda: typed[0] >= chars,
+                    chars * interval_ms * 4 + (chars // PAUSE_EVERY + 1) * pause_ms,
                     tick=type_one, tick_ms=interval_ms)
     settle()
     probe.stop()
 
     result = _typing_metrics(trace.records(), size)
-    result.update(fixture=size, chars=chars, interval_ms=interval_ms)
+    result.update(fixture=size, chars=chars, interval_ms=interval_ms, pause_ms=pause_ms)
     step.close()
     db.close()
     return result
@@ -326,6 +344,12 @@ def _typing_metrics(recs: list[dict], size: str) -> dict:
             stages["ats_extract"].append(dur_ms(ev, "ats_extract"))
             stages["ats_rules"].append(dur_ms(ev, "ats_rules"))
             stages["ats"].append(dur_ms(ev, "ats_extract") + dur_ms(ev, "ats_rules"))
+        if "ats_settled" in ev:  # the settled tier ran (typing paused for SETTLE_MS)
+            stages["ats_read"].append(dur_ms(ev, "ats_read"))
+            stages["ats_settled_rules"].append(dur_ms(ev, "ats_settled_rules"))
+            stages["settled"].append(dur_ms(ev, "ats_settled"))
+        if "ats_deep" in ev:  # ran (or was stopped by the next key) after the settled tier
+            stages["deep (off the key path)"].append(dur_ms(ev, "ats_deep"))
 
     # Saves are deferred (SAVE_IDLE_MS), so they are not tied to a render.
     stages["save (deferred)"] = [r["dur"] / MS for r in recs if r["ev"] == "save"]
@@ -349,7 +373,9 @@ def _typing_metrics(recs: list[dict], size: str) -> dict:
 
 def print_typing(res: dict) -> None:
     print(f"\n### typing: {res['fixture']}  "
-          f"({res['keys']} keys every {res['interval_ms']} ms, "
+          f"({res['keys']} keys every {res['interval_ms']} ms"
+          + (f", a {res['pause_ms']} ms pause every {PAUSE_EVERY}" if res.get("pause_ms") else "")
+          + ", "
           f"{res['renders']} renders, end = {res['paint_event']})\n")
     print("| metric | n | p50 | p95 | max |")
     print("|---|---:|---:|---:|---:|")
@@ -376,6 +402,8 @@ def main() -> int:
     ap.add_argument("--interval", type=int, nargs="+", default=[TYPING_INTERVAL_MS],
                     help="ms between keys in --typing (125 = 8 chars/s burst; "
                          "50 = 20 chars/s stress)")
+    ap.add_argument("--pause", type=int, default=0,
+                    help="--typing: pause this many ms after every 10 keys")
     ap.add_argument("--json", type=Path, help="write raw results here")
     ap.add_argument("--no-fail", action="store_true")
     args = ap.parse_args()
@@ -392,7 +420,7 @@ def main() -> int:
             profile_engine(size, workdir)
         if args.typing:
             for interval in args.interval:
-                tres = bench_typing(size, args.chars, interval, workdir)
+                tres = bench_typing(size, args.chars, interval, workdir, args.pause)
                 print_typing(tres)
                 any_failed |= failed(tres["checks"])
                 results.append(tres)

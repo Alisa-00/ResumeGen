@@ -13,6 +13,9 @@ from typing import Literal
 
 Severity = Literal["fail", "warn"]
 Scope = Literal["template", "content"]
+Tier = Literal["fast", "settled", "deep"]
+
+TIERS: tuple[str, ...] = ("fast", "settled", "deep")
 
 SEVERITIES: tuple[str, ...] = ("fail", "warn")  # display / sort order
 
@@ -63,6 +66,14 @@ class Report:
     def rule_ids(self) -> set[str]:
         """Ids of the rules that produced a finding."""
         return {f.rule_id for f in self.findings}
+
+    def merge(self, other: Report) -> Report:
+        """This report plus ``other``'s findings and passed rules (another
+        tier's): fails first, each report's order kept within a severity."""
+        findings = sorted((*self.findings, *other.findings),
+                          key=lambda f: f.severity != "fail")
+        passed = tuple(dict.fromkeys((*self.passed_rules, *other.passed_rules)))
+        return Report(tuple(findings), passed)
 
     def to_json(self) -> dict:
         """A stable, JSON-safe form (tests and future providers)."""
