@@ -21,7 +21,7 @@ from ui.wizard.sections._controls import ItemControls
 FIELDS = [
     ("name", "Name", "Full name"),
     ("email", "Email", "email@example.com"),
-    ("phone", "Phone", "+1 555 000 0000"),
+    ("phone", "Phone", ""),
     ("location", "Location", "City, Country"),
 ]
 
