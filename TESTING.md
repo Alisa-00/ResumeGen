@@ -430,14 +430,18 @@ uv run python tests/test_matrix_ui.py --quiet # "online check: review and send" 
 | No original value in outgoing data | `test_ats_online.py::test_leak_scan_clean_on_real_resumes` (sample / typical / large, two seeds), `test_anonymize.py::test_typical_has_no_original_left` |
 | Leaks block Send until fixed or acknowledged; edits clear the tick | `test_ats_online_ui.py::test_unacknowledged_leak_blocks_send`, `::test_edit_clears_the_tick_and_rebuilds` |
 | The resume is never modified | `test_ats_online_ui.py` (`main` JSON equal before / after), `test_anonymize.py::test_anonymize_sample` |
+| Free text: own values everywhere; patterns and suggestions only in the summary | `test_anonymize.py::test_summary_repeated_mentions` (a name, phone, city / country, email, URL, handle, each twice; own and someone else's), `::test_free_text_personal_values`, `test_ats_online_ui.py::test_anonymize_suggested_word` |
+| Eden AI: three calls to its host, only the upload carries the PDF, delete after a failed parse | `test_ats_online.py::test_edenai_*`, `::test_calls_stay_on_the_provider_host`, `test_ats_online_ui.py::test_edenai_in_the_dialog_loopback` |
+| Template editor: the sample with the edited template; the library's values are leak-scan needles | `test_ats_online_ui.py::test_template_editor_online_check`, `test_anonymize.py::test_sample_sent_as_typed_with_library_needles` |
 
 Full manual checklist, with a safe test sandbox (a copy of your database,
 sync off, real files never written): `docs/manual-checklist-online-ats.md`
 (`tools/test_sandbox.py`, tested by `tests/test_test_sandbox.py`).
 
-### Manual: `uv run python main.py`, on a COPY of a real database (NOT YET RUN)
+### Manual: `uv run python main.py`, on a COPY of a real database
 
-This sends the ANONYMIZED copy you review to Affinda (your account). There
+This sends the ANONYMIZED copy you review to Affinda and / or Eden AI (your
+accounts). There
 are no custom providers: the only way to check online is a built-in one.
 
 1. With online checks off, no "Check online…" button appears in the resume
@@ -448,20 +452,24 @@ are no custom providers: the only way to check online is a built-in one.
    one (same sections, similar line breaks, same page count) with stand-in
    names, places and employers; dates and skills as typed. Nothing has been
    sent yet.
-4. Put a client's name in a bullet (before opening the check): it is amber
-   with a "Anonymize" button; press it. Select part of a two-word phrase in
+4. Put a client's name in the summary (before opening the check): it is
+   amber with a "Anonymize" button; press it. The same name in a bullet is
+   not suggested (select it instead). Select part of a two-word phrase in
    another field: "Anonymize selection" (and the right-click entry) replace
    the whole words in every field, same length and capitals. Type your own surname into a field on
    the review page: the leak scan lists it in red and Send stays disabled
    until you fix it or tick "Not private, send anyway".
 5. Tick "I reviewed what will be sent", press Send, confirm: one request to
-   `resume-parser.<region>.affinda.com`.
+   `resume-parser.<region>.affinda.com`; Eden AI: three to `api.edenai.run`
+   (upload, parse, delete).
 6. Results: the table of what Affinda read next to your real values (✓ / ≈ /
    ✗), then the findings; "Online: N issues" (or "passed") on the editor
    button; after an edit it reads "(older version)". Double-click a row or
    Show on a finding opens the field.
    (Redirects, timeouts and the one-call limit are covered by the automated
    transport tests on loopback.)
+7. Template editor: "Check online…" sends the sample resume with the template
+   as edited (see the checklist, §8c).
 
 ### Settings tabs and provider accounts (manual, NOT YET RUN)
 

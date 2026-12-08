@@ -113,15 +113,24 @@ class OnlineConfig:
 
     def builtin_providers(self) -> list[Provider]:
         """The ready built-in accounts that "Check online…" can use, as
-        Providers (one call per check; Eden AI's three calls are not yet)."""
-        from ats_online.providers import affinda
+        Providers (Affinda: one call; Eden AI: upload, parse, delete)."""
+        from ats_online.providers import affinda, edenai
 
         out = []
-        if "affinda" in self.ready_accounts():
-            account = self.account("affinda")
+        ready = self.ready_accounts()
+        for pid in ready:
+            account = self.account(pid)
             options = {k: v for k, v in account.items() if k not in ("enabled", "api_key")}
-            out.append(Provider("affinda", ACCOUNTS["affinda"].name, affinda.endpoint(account),
-                                "affinda", True, account["api_key"], options))
+            if pid == "affinda":
+                out.append(Provider("affinda", ACCOUNTS["affinda"].name,
+                                    affinda.endpoint(account), "affinda", True,
+                                    account["api_key"], options))
+            elif pid == "edenai":
+                model = dict(ACCOUNTS["edenai"].field("model").choices).get(
+                    account["model"], account["model"])
+                out.append(Provider("edenai", f"{ACCOUNTS['edenai'].name} ({model})",
+                                    edenai.HOST + edenai.UPLOAD_PATH, "edenai", True,
+                                    account["api_key"], options))
         return out
 
     def enabled_providers(self) -> list[Provider]:

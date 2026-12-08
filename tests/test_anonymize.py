@@ -45,16 +45,18 @@ def section(main: dict, kind: str) -> dict:
 
 
 def typical_main() -> dict:
-    """The sample with non-ASCII names, a bullet full of personal data and a
-    colleague's name."""
+    """The sample with non-ASCII names, a summary full of personal data and a
+    colleague's name, and bullets repeating the resume's own values."""
     main = sample_main()
     contact = section(main, "contact")["data"]
     contact.update(name="Zoë Müller-Łukasz", email="zoe.mueller@corp-mail.de",
                    phone="+49 (30) 1234-5678", location="Kraków, PL")
-    exp = section(main, "experience")["items"]
-    exp[0]["bullets"][0]["text"] = (
+    section(main, "summary")["data"]["text"] = (
         "At Example Corp (corp.example.com) since March 2022, reachable at "
         "zoe.mueller@corp-mail.de or +49 30 1234 5678; mentored by Priya Raman.")
+    exp = section(main, "experience")["items"]
+    exp[0]["bullets"][0]["text"] = ("Led payments at Example Corp in Kraków; reachable at "
+                                    "zoe.mueller@corp-mail.de.")
     exp[1]["bullets"][0]["text"] = "Shipped the 2019 Example Corp roadmap with Kafka and Go."
     return main
 
@@ -480,20 +482,130 @@ def test_known_values() -> None:
 def test_free_text_personal_values() -> None:
     main = typical_main()
     g = anonymize(main, rng=random.Random(14), keyword_library=["Kafka"])
-    exp = section(g.main, "experience")["items"]
-    bullet = exp[0]["bullets"][0]["text"]
+    summary = section(g.main, "summary")["data"]["text"]
     for value in ("Example Corp", "corp.example.com", "zoe.mueller", "corp-mail",
                   "1234 5678"):
-        assert value not in bullet, (value, bullet)
-    assert "mentored by" in bullet and "reachable at" in bullet and "since March 2022" in bullet
+        assert value not in summary, (value, summary)
+    assert "mentored by" in summary and "reachable at" in summary and "since March 2022" in summary
+    exp = section(g.main, "experience")["items"]
     org = exp[0]["organization_name"]
-    assert org in bullet, "free text reuses the field's stand-in"
+    assert org in summary and org in exp[0]["bullets"][0]["text"], \
+        "free text reuses the field's stand-in"
+    for value in ("Example Corp", "Kraków", "zoe.mueller@corp-mail.de"):
+        assert value not in exp[0]["bullets"][0]["text"], "known values: in every free text"
     second = exp[1]["bullets"][0]["text"]
     assert "2019" in second and "Example" not in second and "Kafka and Go" in second
     names = [s.text for s in g.suggestions]
     assert "Priya" in names and "Raman" in names, names
-    assert "Priya Raman" in bullet, "a suggestion is left as typed until the user anonymizes it"
+    assert "Priya Raman" in summary, "a suggestion is left as typed until the user anonymizes it"
     assert "Kafka" not in names and "Shipped" not in names and "March" not in names
+
+
+# A summary naming, each more than once: a name, a phone, a city / country,
+# an email, a URL and a handle. ``own``: the resume's own values (some typed
+# differently from their field); ``others``: someone else's, which only the
+# summary's patterns and suggestions find.
+SUMMARIES = {
+    "own": ("Alex Example builds payment systems. Ask Alex about Lisbon, Portugal; Lisbon "
+            "is home and Portugal too. Email alex@example.com (alex@example.com for "
+            "recruiters), call +1 555 0100 123 or +1 (555) 0100-123. Code: "
+            "https://github.com/example and github.com/example; portfolio example.com, "
+            "example.com/cv. Handle @alexexample, also @alexexample on Mastodon."),
+    "others": ("Mentored by Priya Raman, then Priya Raman led the Nairobi, Kenya office. "
+               "Write to priya.raman@clientco.io or priya.raman@clientco.io, phone "
+               "+44 20 7946 0958 / +44 20 7946 0958, site https://priya.dev/blog and "
+               "https://priya.dev/blog, @priyar and @priyar. I visited Nairobi twice and "
+               "Kenya once."),
+}
+# What each summary mentions, and whether the anonymizer replaces it (True)
+# or suggests it (False: amber, the user decides).
+MENTIONS = {
+    "own": {"Alex Example": True, "Alex": True, "Lisbon": True, "Portugal": False,
+            "alex@example.com": True, "+1 555 0100 123": True, "+1 (555) 0100-123": True,
+            "https://github.com/example": True, "github.com/example": True,
+            "example.com": True, "example.com/cv": True, "@alexexample": True},
+    "others": {"Priya Raman": False, "Nairobi": False, "Kenya": False,
+               "priya.raman@clientco.io": True, "+44 20 7946 0958": True,
+               "https://priya.dev/blog": True, "@priyar": True},
+}
+
+
+def _shape(text: str) -> str:
+    return "".join("0" if c.isdigit() else "A" if c.isupper() else "a" if c.islower() else c
+                   for c in text)
+
+
+def _occurrences(text: str, value: str) -> list[int]:
+    """Start of each whole-word occurrence of ``value`` in ``text``."""
+    return [m.start() for m in re.finditer(r"(?<![\w@./:-])" + re.escape(value)
+                                           + r"(?![\w@-]|[./][\w])", text)]
+
+
+def test_summary_repeated_mentions() -> None:
+    """Every mention in the summary, every time: replaced the same way each
+    time (same length, case and digits kept), or suggested at each place;
+    the leak scan finds nothing. The same text in a bullet: only the
+    resume's own values typed as in their field are replaced, nothing is
+    suggested, and the leak scan flags the own phone typed differently."""
+    from ats_online import leak
+
+    for case, text in SUMMARIES.items():
+        for seed in range(6):
+            main = sample_main()
+            section(main, "summary")["data"]["text"] = text
+            section(main, "experience")["items"][0]["bullets"][0]["text"] = text
+            g = anonymize(main, rng=random.Random(seed))
+            out = section(g.main, "summary")["data"]["text"]
+            bullet = section(g.main, "experience")["items"][0]["bullets"][0]["text"]
+            assert len(out) == len(text), (case, seed, out)
+            suggested = {(s.start, s.text) for s in g.suggestions
+                         if s.path[:3] == ("sections", main["sections"].index(
+                             section(main, "summary")), "data")}
+            for value, replaced in MENTIONS[case].items():
+                where = _occurrences(text, value)
+                assert len(where) >= 2 or value in ("Alex Example", "+1 555 0100 123",
+                                                    "+1 (555) 0100-123",
+                                                    "https://github.com/example",
+                                                    "github.com/example", "example.com/cv",
+                                                    "example.com"), (case, value, where)
+                news = [out[i:i + len(value)] for i in where]
+                if replaced:
+                    for new in news:
+                        assert new != value, (case, seed, value, out)
+                        assert _shape(new) == _shape(value), \
+                            ("capitals, lower case, digits and punctuation kept", value, new)
+                    assert len(set(news)) == 1, ("the same each time", case, value, news)
+                else:
+                    assert news == [value] * len(where), (case, value, news)
+                    for i in where:
+                        for m in G.TOKEN.finditer(value):
+                            assert (i + m.start(), m.group()) in suggested, \
+                                (case, "suggested at each mention", value, i)
+            if case == "own":
+                contact = section(g.main, "contact")["data"]
+                assert out.startswith(contact["name"] + " "), "the name's own stand-in"
+                city = contact["location"].split(",")[0]
+                assert out.count(city) == 2, (city, out)
+            needles = leak.needles(g)
+            assert not leak.scan_text(needles, out, "summary"), (case, seed, out)
+            # bullets: nothing found by pattern or guess
+            assert not any(s.path[3:4] == ("items",) or "bullets" in s.path
+                           for s in g.suggestions)
+            if case == "others":
+                assert bullet == text, "someone else's values: as typed outside the summary"
+            else:
+                assert "Alex" not in bullet and "alex@example.com" not in bullet
+                assert "@alexexample" in bullet, "an unknown handle: only in the summary"
+                hits = leak.scan_text(needles, bullet, "bullet")
+                assert [h.needle for h in hits] == ["5550100123"], hits
+            # the user anonymizes the suggestions: nothing of the original is left
+            outgoing = Outgoing(g)
+            for word in dict.fromkeys(s.text for s in g.suggestions):
+                outgoing.anonymize_word(word)
+            final = section(outgoing.main, "summary")["data"]["text"]
+            assert len(final) == len(text)
+            for value in MENTIONS[case]:
+                assert value not in final, (case, value, final)
 
 
 def test_location_parts_in_free_text() -> None:
@@ -588,6 +700,23 @@ def test_whole_words_and_selection_letter_rule() -> None:
     assert re.fullmatch(r"[a-z]{4}-[a-z]{7} \d", other), "case of each occurrence kept"
     assert phrase.lower() == other.lower(), "the same word, the same replacement"
     assert "ACME" not in out.main_json().upper().replace(phrase.upper(), "")
+
+
+def test_sample_sent_as_typed_with_library_needles() -> None:
+    """The template editor's check: the sample unchanged; the leak scan's
+    values are the library's, minus those the sample itself contains."""
+    from ats_online import run
+
+    library = typical_main()
+    out = run.prepare_sample(sample_main(), library)
+    assert out.anonymized.reverse == {} and out.anonymized.spans == ()
+    assert all_strings(out.main) == all_strings(sample_main())
+    known = {k.text for k in out.anonymized.known}
+    assert {"Zoë Müller-Łukasz", "zoe.mueller@corp-mail.de", "Kraków, PL"} <= known, known
+    assert not known & {"Example Corp", "Lisbon", "Alex", "University of Example"}, known
+    assert run.prepare_sample(sample_main()).anonymized.known == ()
+    word = "Example"
+    assert out.anonymize_word(word) > 0 and word not in out.main_json()
 
 
 def test_field_labels() -> None:

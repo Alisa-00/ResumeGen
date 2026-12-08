@@ -3222,6 +3222,57 @@ def _():
     assert len(parsed.jobs) == 10_000 and len(parsed.skills) == 10_000
 
 
+def _eden_body(**extracted) -> dict:
+    return {"status": "success", "error": None, "output": {"extracted_data": extracted}}
+
+
+@case("ats_online.edenai.read", "happy", "the sample as Eden AI reads it")
+def _():
+    from ats.truth import truth_from
+    from ats_online.providers import edenai
+    from tools.fake_ats_server import edenai_parser_body
+    main = sample_main()
+    parsed = edenai.read(edenai_parser_body(truth_from(view_model(main), main)))
+    assert parsed.name == "Alex Example" and len(parsed.jobs) == 2 and parsed.skills
+    assert [j.ongoing for j in parsed.jobs] == [True, False]
+
+
+@case("ats_online.edenai.read", "zero", "no output, a failed parse: ValueError (no finding)")
+def _():
+    from ats_online.providers import edenai
+    for body in ({}, _eden_body(), {"status": "fail", "error": "x"}, {"detail": "no credit"},
+                 [], ""):
+        rejects(lambda b=body: edenai.read(b), (ValueError,))
+
+
+@case("ats_online.edenai.read", "null", "JSON null fields: read as missing")
+def _():
+    from ats_online.providers import edenai
+    parsed = edenai.read(_eden_body(personal_infos=None, work_experience=None, skills=None,
+                                    education=None, x=1))
+    assert parsed.name is None and parsed.jobs == () and parsed.skills == ()
+
+
+@case("ats_online.edenai.read", "min", "one job with only a title, one 1-char skill")
+def _():
+    from ats_online.providers import edenai
+    parsed = edenai.read(_eden_body(work_experience={"entries": [{"title": "X"}]},
+                                    skills=[{"name": "C"}]))
+    assert parsed.jobs[0].title == "X" and parsed.jobs[0].start is None
+    assert not parsed.jobs[0].ongoing and parsed.skills == ("C",)
+
+
+@case("ats_online.edenai.read", "max", "10k jobs, 10k skills, 100k-char texts: under 5 s")
+def _():
+    from ats_online.providers import edenai
+    jobs = [{"title": "T" * 100_000, "company": "O", "start_date": "2020-01-01",
+             "end_date": "Present"}] * 10_000
+    body = _eden_body(work_experience={"entries": jobs},
+                      skills=[{"name": f"S{i}"} for i in range(10_000)])
+    parsed = timed(lambda: edenai.read(body), 5.0)
+    assert len(parsed.jobs) == 10_000 and len(parsed.skills) == 10_000
+
+
 @case("ats_online.deanonymize_text", "happy", "stand-in name mapped back, date as sent")
 def _():
     import random

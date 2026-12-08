@@ -667,3 +667,38 @@ Still open:
 - Open item 1 above now reduces to the free-text patterns (emails, URLs,
   domains, phones, handles) and the capitalized-word suggestions: still the
   user's decision.
+
+## Direction update (2026-12-08, part 4, from the user)
+
+- **Free-text detection only in the summary** (closes open item 1): the
+  patterns (emails, URLs, domains, phones, @handles) and the capitalized-word
+  suggestions run on the summary only (`pii.DETECT_IN`). The resume's own
+  values are still replaced in every free-text field (bullets, project
+  text, languages): that is not picking. Anything else in a bullet is sent as
+  typed unless the user selects it on the review page; the leak scan still
+  flags the user's own values typed differently (a phone's digits).
+  Tested with summaries that name, each twice, a name, a phone, a city /
+  country, an email, a URL and a handle, the user's own and someone else's
+  (`tests/test_anonymize.py::test_summary_repeated_mentions`).
+- **US / AU Affinda regions**: real endpoints, nothing more to check.
+- **Eden AI is a "Check online…" provider** with its own code
+  (`providers/edenai.py` steps + `read`, `strategies/builtin.py`
+  `EdenAiStrategy`), which approves its three calls (upload, parse, delete;
+  all to api.edenai.run). A check may now be several calls
+  (`run.send_steps`): every call to the provider's own host (checked when
+  built and again when sent), exactly one carries the resume and is built
+  before the review; later calls are shown with a placeholder for the
+  upload's file id; after a failure only cleanup calls run (the delete); a
+  failed delete is a note on the result. The confirmation lists each
+  provider's calls. The reader handles Eden AI's standard schema (current
+  job: "Present", empty, or the day of the parse).
+- **Online check in the template editor** (§12 "later", now done): "Check
+  online…" in the template editor's header sends the synthetic sample
+  rendered with the template as edited (whatever the preview shows),
+  through the same dialog (`sample=True`): nothing anonymized
+  (`anonymize.as_typed`), and the leak scan looks for the library's
+  personal values, except those the sample itself contains, so a template
+  printing the user's name is caught before Send. Results in memory, on the
+  editor's button ("(older version)" after an edit, reset on another
+  template).
+- **Other providers** (Textkernel, RChilli, …): deferred.

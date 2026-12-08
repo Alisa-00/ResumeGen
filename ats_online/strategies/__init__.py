@@ -12,9 +12,9 @@ from __future__ import annotations
 from ats_online.strategies._base import (
     HttpRequest, HttpResponse, PartInfo, Payload, RemoteIssue, Strategy, StrategyError,
 )
-from ats_online.strategies.builtin import AffindaStrategy  # noqa: E402 (after _base)
+from ats_online.strategies.builtin import AffindaStrategy, EdenAiStrategy  # noqa: E402
 
-STRATEGIES: dict[str, Strategy] = {s.id: s for s in (AffindaStrategy(),)}
+STRATEGIES: dict[str, Strategy] = {s.id: s for s in (AffindaStrategy(), EdenAiStrategy())}
 
 __all__ = ["STRATEGIES", "HttpRequest", "HttpResponse", "PartInfo", "Payload", "RemoteIssue",
            "Strategy", "StrategyError"]

@@ -4,7 +4,8 @@ A fake online ATS provider for the tests of the online ATS checks
 (docs/plans/ats-online.md). Binds to 127.0.0.1 ONLY; it never makes a
 network call itself. It records every request it receives and answers with
 the reply function it is given (default: a small JSON object);
-``affinda_parser_body`` builds what Affinda's Resume Parser would answer.
+``affinda_parser_body`` builds what Affinda's Resume Parser would answer,
+``edenai_reply`` what Eden AI's upload / parse / delete calls would.
 
 Used in-process by the tests: ``FakeAts(...)`` as a context manager.
 """
@@ -51,6 +52,62 @@ def affinda_parser_body(truth, *, org_suffix: dict[int, str] | None = None,
                        "fieldsOfStudy": []} for e in truth.education],
         "skills": [{"text": s.text, "name": s.text} for s in truth.skills]},
         "meta": {"schemaVersion": "1.0"}}
+
+
+def edenai_parser_body(truth, *, org_suffix: dict[int, str] | None = None,
+                       links: int | None = None, provider: str = "affinda") -> dict:
+    """An Eden AI universal-ai resume-parser response (its standard schema)
+    that read ``truth`` correctly, with the same exceptions as
+    ``affinda_parser_body``. Current jobs end on "Present" (other parsers:
+    empty, or Affinda's day of the parse). The shape is that of real
+    responses to the synthetic sample."""
+    def day(ym) -> str | None:
+        return f"{ym[0]:04d}-{ym[1] or 1:02d}-01" if ym else None
+
+    first, _, last = (truth.name.text if truth.name else "").partition(" ")
+    jobs = [{"title": job.title.text if job.title else None,
+             "company": (job.org.text if job.org else "") + (org_suffix or {}).get(i, ""),
+             "start_date": day(job.start_ym),
+             "end_date": "Present" if job.ongoing else day(job.end_ym),
+             "location": {"formatted_location": None}, "description": None}
+            for i, job in enumerate(truth.jobs)]
+    return {
+        "status": "success", "cost": "0.070000000", "provider": provider, "feature": "ocr",
+        "subfeature": "resume_parser", "output_format": "full", "error": None,
+        "original_response": None,
+        "output": {"extracted_data": {
+            "personal_infos": {
+                "name": {"first_name": first, "last_name": last,
+                         "raw_name": truth.name.text if truth.name else None},
+                "mails": [truth.email.text] if truth.email else [],
+                "phones": [truth.phone.text] if truth.phone else [],
+                "urls": [u.text for u in truth.urls][:links]},
+            "education": {"entries": [
+                {"title": e.degree.text if e.degree else None,
+                 "establishment": e.school.text if e.school else None,
+                 "accreditation": None} for e in truth.education]},
+            "work_experience": {"entries": jobs},
+            "skills": [{"name": s.text, "type": "Specialized Skill"} for s in truth.skills]}}}
+
+
+def edenai_reply(parse_body: dict | None = None, *, upload: int = 200, parse: int = 200,
+                 delete: int = 200, file_id: str = "file-eden-test"):
+    """A reply function for FakeAts answering Eden AI's three calls."""
+    def reply(got: "Received") -> tuple[int, list, bytes]:
+        if got.path == "/v3/upload":
+            status, body = upload, ({"file_id": file_id} if upload == 200 else
+                                    {"detail": "Invalid API key"})
+        elif got.path == "/v3/universal-ai":
+            status, body = parse, (parse_body if parse == 200 else
+                                   {"detail": "Insufficient AI credit. Please top up your "
+                                              "balance."})
+        elif got.path == "/v3/upload/delete":
+            status, body = delete, {"deleted_count": 1} if delete == 200 else {"detail": "x"}
+        else:
+            status, body = 404, {"detail": "Not Found"}
+        return status, [("Content-Type", "application/json")], json.dumps(body).encode()
+
+    return reply
 
 
 @dataclass

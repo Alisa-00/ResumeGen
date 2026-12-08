@@ -6,10 +6,9 @@ The built-in online ATS providers and the account settings each one needs
 the provider's own host). Qt-free, no I/O.
 
 Each provider's requests are built, and its responses read, in
-ats_online/providers/<id>.py. An enabled, complete Affinda account is offered
-by the resume editor's "Check online…" (ats_online/config.py:
-builtin_providers); Eden AI (three calls per check) only by
-tools/online_trial.py so far.
+ats_online/providers/<id>.py. An enabled, complete account is offered by
+"Check online…" in the resume and template editors (ats_online/config.py:
+builtin_providers); tools/online_trial.py uses the same accounts.
 """
 
 from __future__ import annotations
@@ -82,7 +81,6 @@ EDENAI_MODELS = (
     ("affinda", "Affinda"),
     ("extracta", "Extracta"),
     ("klippa", "Klippa"),
-    ("senseloaf", "SenseLoaf"),
     ("openai", "OpenAI"),
 )
 
@@ -108,11 +106,12 @@ EDENAI = AccountSpec(
                           "mock data in the real format."),
         AccountField("model", "Parser", CHOICE, EDENAI_MODELS, default="affinda",
                      editable=True, pattern=r"[a-z0-9_-]{1,40}(/[A-Za-z0-9._-]{1,60})?",
-                     help="The parser Eden AI runs: ocr/resume_parser/<parser>."),
+                     help="The parser Eden AI runs: ocr/resume_parser/<parser>. "
+                          "Tried with the sample: affinda, extracta, klippa, openai."),
     ),
     signup_url="https://app.edenai.run/",
-    notes="Three calls to api.edenai.run per check: upload the PDF (kept 1 day at most), "
-          "parse it, delete it. A real key is billed per parse (Affinda via Eden AI ≈ "
+    notes="Three calls to api.edenai.run per check: upload the anonymized PDF (kept 1 "
+          "day at most), parse it, delete it (also when the parse failed). A real key is billed per parse (Affinda via Eden AI ≈ "
           "$0.07 per file).",
 )
 

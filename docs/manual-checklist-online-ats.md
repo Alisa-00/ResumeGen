@@ -1,8 +1,10 @@
 # Manual checklist: online ATS checker and anonymizer
 
-Everything built for "Check online…" so far: settings, the Affinda account,
-the anonymizer and its field rules, the review page (edit, anonymize all,
-anonymize selection, suggestions, leak scan), sending, results. The automated
+Everything built for "Check online…" so far: settings, the Affinda and Eden AI
+accounts, the anonymizer and its field rules, the review page (edit,
+anonymize all, anonymize selection, summary suggestions, leak scan), sending,
+results, and the template editor's check on the sample resume (§8b, §8c are
+new on 2026-12-08, with 4.17–4.21). The automated
 suites cover the logic (TESTING.md §10). This list covers what only a person
 can judge: how it looks, how it reads, and how it behaves on your real data.
 
@@ -89,9 +91,10 @@ It only exists in the copy.
 - [ ] 2.5 The key is not in the database:
       `grep -c "<key>" ~/resumegen-test-sandbox/data/resume_orchestrator.db`
       prints 0.
-- [ ] 2.6 The Eden AI section exists. Its note says it can only be tried with
-      the synthetic sample (trial tool). No custom provider list, no
-      Add / Edit / Remove.
+- [ ] 2.6 The Eden AI section: tick *Use Eden AI*, paste the key, pick a parser
+      (Affinda, Extracta, Klippa, OpenAI), Save. Its note says three calls
+      (upload, parse, delete). No custom provider list, no Add / Edit /
+      Remove.
 - [ ] 2.7 Tick *Enable online ATS checks*, Save, and open a resume: the
       **Check online…** button appears.
 
@@ -188,13 +191,24 @@ Check online → **Next: prepare the anonymized copy**. Use a real application.
 - [ ] 4.16 Websites: `https://`, `www.` and platform hosts (linkedin.com,
       github.com) kept; your handle / domain replaced.
 
-**Free text** (summary, bullets, project text)
+**Free text** (summary, bullets, project text). For 4.18–4.21, put in your
+summary (in the sandbox) a name, a phone, a city or country, an email, a URL
+and a handle, each **twice**; copy the same sentence into a bullet.
 - [ ] 4.17 Your own name, employer, school and city are replaced where they
-      repeat in free text, with the **same** stand-in as in their own field.
-- [ ] 4.18 Emails, URLs and phone numbers inside free text are replaced.
-- [ ] 4.19 Other capitalized words (client names, people) are **amber**
-      suggestions. They are sent as typed unless you click "Anonymize".
-- [ ] 4.20 Product, technology and skill names from your library are not
+      repeat in any free text (summary **and** bullets), with the **same**
+      stand-in as in their own field.
+- [ ] 4.18 In the **summary**: every email, URL, phone number and @handle is
+      replaced, each time by the same replacement, same length, capitals,
+      digits and punctuation kept.
+- [ ] 4.19 In the **summary**: other capitalized words (client names, people,
+      a country) are **amber** suggestions at each mention, with an
+      "Anonymize “…”" button under the field. They are sent as typed unless
+      you click it.
+- [ ] 4.20 In the **bullet**: only your own values typed as in their field are
+      replaced; someone else's email / URL / phone / handle and names stay
+      as typed and nothing is amber. Your own phone typed differently (e.g.
+      with brackets) is a **red leak-scan hit** (§7), not sent silently.
+- [ ] 4.21 Product, technology and skill names from your library are not
       suggested.
 
 ## 5. The review page: editing
@@ -253,9 +267,13 @@ Check each in the review.
 - [ ] 7.5 Any edit after ticking clears the tick **and** the
       acknowledgements.
 - [ ] 7.6 The request shown names the host (`resume-parser.<region>.affinda.com`),
-      shows the Authorization header masked, and a body hash.
-- [ ] 7.7 Press Send: **"Send the anonymized resume?"** lists the host.
-      **No** sends nothing and returns to the review.
+      shows the Authorization header masked, and a body hash. Eden AI shows
+      "3 requests": 1. the upload (the PDF), 2. parse and 3. delete, both
+      "built from the upload's response" with `<file_id from the upload's
+      response>` in their JSON (View 'json'), all to `api.edenai.run`.
+- [ ] 7.7 Press Send: **"Send?"** lists each host and its calls ("Eden AI
+      (…) (api.edenai.run): 3 requests: upload…, parse it, delete the
+      upload"). **No** sends nothing and returns to the review.
 
 ## 8. Sending to Affinda: a real network call, your approval
 
@@ -278,8 +296,40 @@ the first send, consider a test application with made-up data.
       application. Nothing from the anonymized copy is in it.
 - [ ] 8.8 Without network (Wi-Fi off), Send gives an error result, not a
       hang or a retry.
-- [ ] 8.9 Region: if your account is US or Global, it parses (EU is the only
-      region verified so far with a real parse).
+
+## 8b. Sending to Eden AI: three real calls, your approval
+
+Set up Eden AI (2.6). A real key is billed per parse (~$0.07 with Affinda as
+the parser); a Sandbox key is free and answers with made-up data.
+
+- [ ] 8b.1 Check online lists **Eden AI (<parser>)** next to Affinda; "Run all"
+      counts both. Pick only Eden AI, Next, review, Send → Yes.
+- [ ] 8b.2 Results: the same table as Affinda's, headed by the provider name;
+      the findings say "Eden AI (<parser>) read …". Real values only.
+- [ ] 8b.3 In the Eden AI app (app.edenai.run → Files, if shown), the upload
+      is gone: the delete ran.
+- [ ] 8b.4 A failed parse (e.g. no credit, or an unknown parser typed in the
+      settings) shows an error result naming the HTTP status; the upload is
+      still deleted.
+- [ ] 8b.5 Both providers at once: two result boxes, each with its own table.
+
+## 8c. Template editor: Check online… (the sample resume)
+
+- [ ] 8c.1 Settings → Templates: with online checks enabled, the template
+      editor's header has **Check online…** (before Revert); with them off,
+      it has none.
+- [ ] 8c.2 Switch the preview to *My library*, then Check online: the dialog
+      says the **sample resume** (Alex Example) is sent, and the review's
+      fields and PDF are the sample's, with **this template as edited**
+      (change a heading first, unsaved: the review PDF shows it).
+- [ ] 8c.3 Nothing is green (nothing anonymized) and the leak scan is clean.
+- [ ] 8c.4 Type your own name into a heading label (Layout), then Check
+      online → Check again → Next: a **red** leak-scan hit names your name;
+      Send stays disabled until you fix or acknowledge it. Undo the label.
+- [ ] 8c.5 Send → **"Send?"** says "The sample resume with this template".
+      Results: about the sample; the button reads "Online: N issues" /
+      "Online: passed", "(older version)" after a template edit, and back to
+      "Check online…" when you open another template.
 
 ## 9. Nothing else changed
 
@@ -295,7 +345,7 @@ the first send, consider a test application with made-up data.
 
 - [ ] 10.1 `uv run python tools/test_sandbox.py run tools/online_trial.py --provider affinda --dry-run`
       writes the request it would send and sends nothing.
-- [ ] 10.2 (Eden AI: later, as decided.)
+- [ ] 10.2 The same with `--provider edenai --dry-run`: three calls listed.
 
 ## 11. Finish
 

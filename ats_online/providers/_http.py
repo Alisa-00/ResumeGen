@@ -64,6 +64,17 @@ class Step:
     request: HttpRequest | Callable[[list[HttpResponse]], HttpRequest]
     cleanup: bool = False  # runs even when a previous step failed (deletes uploads)
     sends_resume: bool = False  # the PDF goes out in this call
+    # A request built from previous responses, shown on the review page as
+    # this (a placeholder for the value it will take from them).
+    preview: HttpRequest | None = None
+
+    def shown(self) -> HttpRequest:
+        """The request as the review page shows it (and the leak scan searches)."""
+        if isinstance(self.request, HttpRequest):
+            return self.request
+        if self.preview is None:
+            raise StrategyError(f"'{self.label}' has no preview to review.")
+        return self.preview
 
 
 Steps = Iterator[Step] | list[Step]

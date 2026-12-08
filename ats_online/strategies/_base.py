@@ -1,9 +1,10 @@
 """
 ats_online/strategies/_base.py
 What a provider strategy works with (docs/plans/ats-online.md §5.1). A
-strategy builds the provider's ONE request from a Payload and reads its ONE
-response into RemoteIssues. Strategies never do I/O (no network, no files):
-transport.py sends, and only after the user confirmed.
+strategy builds the provider's request from a Payload (or, with
+``build_steps``, its few calls to its own host: providers/_http.py Step) and
+reads the response into RemoteIssues. Strategies never do I/O (no network,
+no files): transport.py sends, and only after the user confirmed.
 """
 
 from __future__ import annotations
@@ -101,7 +102,9 @@ class Strategy(Protocol):
     def validate_options(self, options: dict) -> list[str]:
         """Problems with ``options`` ([] when valid)."""
 
-    def build_request(self, provider: Provider, payload: Payload) -> HttpRequest: ...
+    def build_request(self, provider: Provider, payload: Payload) -> HttpRequest:
+        """The call that carries the resume. A strategy with several calls
+        also has ``build_steps(provider, payload) -> list[Step]``."""
 
     def parse_response(self, provider: Provider, payload: Payload,
                        response: HttpResponse) -> list[RemoteIssue]: ...

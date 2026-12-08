@@ -50,8 +50,8 @@ printed and never written to the output folder.
 The values are saved to `~/.resumegen_ats_online.json` (readable by you
 only). They are not in the database, so they are never synced. "Enable online
 ATS checks" doesn't need to be on for the trial. With it on, a ready Affinda
-account is also offered by the resume editor's "Check online…" (an anonymized copy
-you review first); Eden AI is not yet.
+or Eden AI account is also offered by "Check online…" in the resume editor (an
+anonymized copy you review first) and the template editor (the sample).
 
 ## 3. Run the trial
 

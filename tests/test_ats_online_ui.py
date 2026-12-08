@@ -27,7 +27,7 @@ sys.path.insert(0, str(ROOT))
 sys.path.insert(0, str(ROOT / "tests"))
 
 from PySide6.QtCore import QEventLoop, QTimer  # noqa: E402
-from PySide6.QtWidgets import QApplication, QLineEdit, QMessageBox  # noqa: E402
+from PySide6.QtWidgets import QApplication, QLabel, QLineEdit, QMessageBox  # noqa: E402
 
 from ats.model import Location  # noqa: E402
 from ats_online import config as C  # noqa: E402
@@ -36,7 +36,9 @@ from ats_online.strategies import HttpResponse  # noqa: E402
 from db.database import Database  # noqa: E402
 from resume.doc import find_section  # noqa: E402
 from test_ats import NoNetwork  # noqa: E402
-from tools.fake_ats_server import FakeAts, affinda_parser_body  # noqa: E402
+from tools.fake_ats_server import (  # noqa: E402
+    FakeAts, affinda_parser_body, edenai_parser_body, edenai_reply,
+)
 from tools.perf_fixtures import build_fixture  # noqa: E402
 from ui.ats.online_dialog import OnlineCheckDialog  # noqa: E402
 from ui.ats.online_settings import OnlineSettings, masked  # noqa: E402
@@ -62,10 +64,17 @@ def _spin(done, timeout_ms: int = 20_000) -> bool:
     return done()
 
 
-def configure(enabled: bool = True, ready: bool = True) -> None:
-    """Online checks on (or off) with an Affinda account (ready or turned off)."""
-    OnlineConfig(enabled, [], {"affinda": {"enabled": ready, "region": "api.eu1.affinda.com",
-                                           "api_key": AFFINDA_KEY}}).save()
+EDEN_KEY = "eden-secret-0123456789"
+
+
+def configure(enabled: bool = True, ready: bool = True, eden: bool = False) -> None:
+    """Online checks on (or off) with an Affinda account (ready or turned off),
+    and an Eden AI one (``eden``)."""
+    accounts = {"affinda": {"enabled": ready, "region": "api.eu1.affinda.com",
+                            "api_key": AFFINDA_KEY}}
+    if eden:
+        accounts["edenai"] = {"enabled": True, "api_key": EDEN_KEY, "model": "extracta"}
+    OnlineConfig(enabled, [], accounts).save()
 
 
 def unconfigure() -> None:
@@ -250,12 +259,22 @@ def test_broken_provider_blocks_send() -> None:
 
 
 def test_anonymize_suggested_word() -> None:
+    """Names in the summary are suggested (amber, a button); in a bullet they
+    are not (select them to anonymize)."""
     configure()
     step = new_step()
+    find_section(step.doc["main"], "summary")["data"]["text"] = \
+        "Engineer mentored by Priya Raman."
     exp = find_section(step.doc["main"], "experience")["items"][0]
-    exp["bullets"][0]["text"] = "Mentored by Priya Raman on the parser."
+    exp["bullets"][0]["text"] = "Paired with Priya Raman on the parser."
     dlg = open_review(step)
     assert "Priya" in dlg.outgoing.main_json()
+    suggested = {(s.path[1], s.text) for s in dlg.outgoing.anonymized.suggestions}
+    summary_at = step.doc["main"]["sections"].index(find_section(step.doc["main"], "summary"))
+    assert suggested == {(summary_at, "Priya"), (summary_at, "Raman")}, suggested
+    row = next(r for path, r in dlg._rows.items() if path[1] == summary_at)
+    buttons = [row.suggestions.itemAt(i).widget() for i in range(row.suggestions.count())]
+    assert [b.text() for b in buttons if b] == ["Anonymize “Priya”", "Anonymize “Raman”"]
     dlg.anonymize_word("Priya")
     assert "Priya" not in dlg.outgoing.main_json()
     assert _spin(lambda: dlg.review is not None)
@@ -489,6 +508,134 @@ def test_end_to_end_loopback() -> None:
         assert step.online_btn.text() == "Online: passed", "read correctly: no findings"
         dlg.close()
         step.deleteLater()
+
+
+def test_edenai_in_the_dialog_loopback() -> None:
+    """Eden AI next to Affinda: the review shows its three calls (the later
+    two with the upload's id as a placeholder), the confirmation lists them,
+    and Send makes them, in order, to its host only."""
+    from ats_online.providers import edenai
+
+    holder: list[OnlineCheckDialog] = []
+
+    def reply(got):
+        if got.path.startswith("/v3/"):
+            body = edenai_parser_body(holder[0].review.payload.truth, provider="extracta")
+            return edenai_reply(body)(got)
+        body = affinda_parser_body(holder[0].review.payload.truth)
+        return 200, [("Content-Type", "application/json")], json.dumps(body).encode()
+
+    asked = []
+    with FakeAts(reply) as fake, \
+            patch("ats_online.providers.affinda.endpoint", lambda _account: fake.url), \
+            patch.object(edenai, "HOST", f"http://127.0.0.1:{fake.port}"):
+        configure(eden=True)
+        step = new_step()
+        dlg = step.open_online_check(confirm=lambda _w, prepared, what: asked.append(
+            ([len(p.steps) for p in prepared], what)) or True)
+        holder.append(dlg)
+        assert [p.name for _b, p in dlg._choices] == ["Affinda", "Eden AI (Extracta)"]
+        dlg.start_review()
+        assert _spin(lambda: dlg.review is not None), dlg.send_problems()
+        assert fake.received == [] and dlg.review.hits == (), dlg.review.hits
+        eden = next(p for p in dlg.review.prepared if p.provider.id == "edenai")
+        assert [label for label, _r in eden.shown()] == [
+            "upload the PDF (expires in 1 day)", "parse it", "delete the upload"]
+        texts = "\n".join(w.text() for w in dlg._details.findChildren(QLabel))
+        assert "3 requests: upload the PDF" in texts and edenai.PREVIEW_ID not in texts
+        assert "built from the upload's response" in texts and EDEN_KEY not in texts
+        dlg.reviewed.setChecked(True)
+        assert dlg.send() and _spin(lambda: len(dlg.results) == 2)
+        assert asked == [([1, 3], "the anonymized resume you reviewed")], asked
+        paths = sorted(g.path for g in fake.received)
+        assert paths == ["/check", "/v3/universal-ai", "/v3/upload", "/v3/upload/delete"], paths
+        upload = next(g for g in fake.received if g.path == "/v3/upload")
+        assert upload.body == eden.request.body, "sent == reviewed"
+        assert all(not isinstance(r, str) for _p, r in dlg.results.values()), dlg.results
+        assert step.online_btn.text() == "Online: passed", step.online_btn.text()
+        dlg.close()
+        step.deleteLater()
+    unconfigure()
+
+
+def _template_editor():
+    from ui.template_editor.editor import TemplateEditor
+    global _count
+    _count += 1
+    fx = build_fixture(_tmp / f"tpl-{_count}.db", "typical")
+    db = Database(fx.db_path)
+    db.connect()
+    from ui.template_editor import model
+    editor = TemplateEditor(db)
+    editor.set_template(model.default_template(), stored=True)
+    editor.resize(1400, 900)
+    editor.show()
+    assert _spin(lambda: editor.render_loop.idle() and editor._pdf_bytes is not None)
+    return editor, db
+
+
+def test_template_editor_online_check() -> None:
+    """The template editor sends the SAMPLE resume with the template as
+    edited (even while it previews the library); the leak scan flags a
+    library value the template prints itself; results show on its button."""
+    from resume import doc as resume_doc
+    from resume.sample import sample_main
+
+    unconfigure()
+    editor, db = _template_editor()
+    assert editor.online_btn is None, "off: no button"
+    editor.hide()
+    configure()
+    editor.show()
+    assert editor.online_btn is not None and editor.online_btn.isVisible()
+    db.conn.execute("UPDATE contact SET name = ?, email = ?", ("Maren Quistgaard",
+                                                              "maren@quistgaard.dk"))
+    db.conn.commit()
+    editor.set_preview_data("library")
+    library = resume_doc.build(db, None)["main"]
+    own_name = find_section(library, "contact")["data"]["name"]
+    assert own_name and own_name != "Alex Example"
+
+    rec = Recorder()
+    asked = []
+    with NoNetwork() as guard:
+        dlg = editor.open_online_check(send=rec, confirm=lambda _w, _p, what: asked.append(
+            what) or True)
+        rec.dlg = dlg
+        assert dlg.sample and "sample resume" in dlg.windowTitle() + dlg.wording.intro
+        dlg.start_review()
+        assert _spin(lambda: dlg.review is not None), dlg.send_problems()
+        assert not guard.attempts and rec.sent == []
+    truth = dlg.review.payload.truth
+    assert truth.name.text == find_section(sample_main(), "contact")["data"]["name"]
+    assert dlg.outgoing.anonymized.reverse == {}, "the sample is sent as typed"
+    assert dlg.review.hits == (), dlg.review.hits
+    style = json.loads(dlg.outgoing.main_json())["style"]
+    assert style == json.loads(editor._sample_json())["style"], "the template as edited"
+    dlg.reviewed.setChecked(True)
+    assert dlg.send() and _spin(lambda: len(dlg.results) == 1)
+    assert asked == ["the sample resume with this template"]
+    assert own_name.encode() not in rec.sent[0].body
+    assert editor.online_btn.text() == "Online: 1 issue", editor.online_btn.text()
+    dlg.close()
+
+    # a template that prints the user's own name: caught before Send
+    editor.layout_form.fields["label:summary"].setText(own_name[:40])
+    assert editor.online_btn.text().endswith("(older version)")
+    dlg = editor.open_online_check(send=Recorder(), confirm=lambda *_a: True)
+    assert dlg.page() == "results", "opens on the last results"
+    dlg._check_again()
+    dlg.start_review()
+    assert _spin(lambda: dlg.review is not None)
+    hits = [h for h in dlg.review.hits if h.needle]
+    assert hits and any(own_name.split()[0] in h.needle for h in hits), dlg.review.hits
+    assert any("leak-scan hit" in p for p in dlg.send_problems())
+    dlg.close()
+    editor.set_template(editor.template(), stored=False)
+    assert editor.online_btn.text() == "Check online…", "results were another template's"
+    editor.deleteLater()
+    db.close()
+    unconfigure()
 
 
 def test_affinda_results_table() -> None:

@@ -724,7 +724,7 @@ def anonymize(main: dict, rng: random.Random | None = None, today: date | None =
             if rule == KEEP or not value or _stage(rule) != stage:
                 continue
             if rule == FREE:
-                new, found, suggested = scrubber.scrub(value, path)
+                new, found, suggested = scrubber.scrub(value, path, kind in pii.DETECT_IN)
                 spans += found
                 suggestions += suggested
             else:
@@ -735,3 +735,24 @@ def anonymize(main: dict, rng: random.Random | None = None, today: date | None =
     # review (outgoing.py) map back too.
     return Anonymized(out, ctx.reverse, ctx.tld_reverse, tuple(spans),
                    tuple(suggestions), tuple(known), ctx)
+
+
+def as_typed(main: dict, library_main: dict | None = None,
+             rng: random.Random | None = None, rules: Rules | None = None) -> Anonymized:
+    """``main`` (the synthetic sample) left as typed: nothing replaced, nothing
+    to map back. ``known`` (what the leak scan looks for) are the personal
+    values of ``library_main``, the user's own data, as ``anonymize`` would
+    find them in it, except those the sample itself contains (made-up data
+    and public: a user living in "Lisbon" is not flagged for the sample's
+    "Lisbon, PT"). The context still serves "Anonymize selection", never
+    producing one of those values."""
+    from ats_online import pii
+
+    out = copy.deepcopy(main)
+    leaves = list(string_leaves(out))
+    library = list(string_leaves(library_main)) if library_main else []
+    ctx = AnonymizeContext.for_document((value for *_rest, value in leaves + library), rng)
+    sample = " ".join(" ".join(fold(t) for t in TOKEN.findall(v)) for *_r, v in leaves)
+    known = [k for k in (pii.known_values(library, field_rules(rules)) if library else [])
+             if f" {' '.join(fold(t) for t in TOKEN.findall(k.text))} " not in f" {sample} "]
+    return Anonymized(out, ctx.reverse, ctx.tld_reverse, (), (), tuple(known), ctx)

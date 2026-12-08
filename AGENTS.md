@@ -244,14 +244,15 @@ resumegen/
 │   ├── outgoing.py      # Outgoing: the anonymized copy the user reviews and edits
 │   ├── leak.py          # leak scan: original values in the PDF, its text, the requests
 │   ├── strategies/      # STRATEGIES: _base (HttpRequest, Payload, ...), builtin
-│   │                    #   (Affinda as a "Check online…" provider); no custom providers
+│   │                    #   (Affinda, Eden AI as "Check online…" providers); no custom ones
 │   ├── standins.py      # stand-in names, places, sample company words; kept words
 │   ├── deanonymize.py   # provider issues -> Findings on the real resume
 │   ├── compare.py       # what a provider's parser read vs what was sent -> issues + Rows
 │   ├── config.py        # OnlineConfig: ~/.resumegen_ats_online.json (never synced)
 │   ├── accounts.py      # built-in providers (Affinda, Eden AI): account fields, validation
 │   ├── providers/       # requests (steps) and response readers (read -> ParsedResume)
-│   ├── run.py           # prepare / build_payload / build_requests / check_provider
+│   ├── run.py           # prepare(_sample) / build_payload / build_requests / send_steps /
+│   │                    #   check_provider
 │   └── transport.py     # the ONLY network module of this feature (urllib, one call)
 ├── ui/
 │   ├── ui.py           # Main window, navigation
@@ -519,12 +520,13 @@ Optional, **off by default**, configured per machine in
 Providers are built in only, one implementation each (no user-defined
 endpoints: the declarative `generic_json` strategy was removed on purpose).
 
-- **Network**: the only traffic is one HTTPS request per selected provider,
-  sent after the user pressed Send on the review page and confirmed the
-  hosts. `ats_online/transport.py` is the only module of the feature that
+- **Network**: the only traffic is each selected provider's calls (Affinda:
+  one HTTPS request; Eden AI: three, upload / parse / delete, all to
+  api.edenai.run, approved by the user 2026-12-08), sent after the user
+  pressed Send on the review page and confirmed the hosts and calls. `ats_online/transport.py` is the only module of the feature that
   imports a network module, and it is imported only inside
-  `ui/ats/online_dialog.py:network_send` (at Send). It allows one call
-  (`CallBudget`), follows no redirect, keeps no cookies, needs `https://`
+  `ui/ats/online_dialog.py:network_send` (at Send). It allows one call per
+  request (`CallBudget`), follows no redirect, keeps no cookies, needs `https://`
   (plain `http://` only for localhost / 127.0.0.1 / ::1), caps the response at
   2 MiB, sends `User-Agent: ResumeGen`. No "test connection", no retries.
   `tests/test_ats_online.py` scans the repo: only `sync/client.py`,
@@ -532,7 +534,13 @@ endpoints: the declarative `generic_json` strategy was removed on purpose).
   network modules (`tools/online_trial.py` sends through `transport`).
   Tests reach loopback servers only. **Any new call needs the user's
   approval.**
-- **Flow** (`ui/ats/online_dialog.py`): Choose (providers) → Review → Results.
+- **Flow** (`ui/ats/online_dialog.py`): Choose (providers) → Review → Results,
+  from the resume editor (`StepPreview`, the resume anonymized) and from the
+  template editor (`TemplateEditor`, `sample=True`: the synthetic sample
+  rendered with the template as edited, whatever the preview shows, sent as
+  typed (`run.prepare_sample` / `anonymize.as_typed`); the leak scan looks
+  for the library's personal values, minus those the sample itself
+  contains, so a template that prints them is caught).
   Choose offers "Run all online checks" (every ready provider, also ones set
   up later; the individual boxes ticked and greyed out) or a pick of
   providers; both are remembered (`OnlineConfig.select_all` /
@@ -544,7 +552,10 @@ endpoints: the declarative `generic_json` strategy was removed on purpose).
   for the current outgoing state, every request was built, every leak hit is
   fixed or acknowledged, and "I reviewed what will be sent" is ticked. Any
   edit clears the tick and the acknowledgements. The request objects shown
-  are the objects sent. The resume document is never written; results live
+  are the objects sent; a call built from an earlier response (Eden AI's
+  parse / delete take the upload's file id) is shown with a placeholder
+  (`Step.preview`), and is checked again at send time to go to the
+  provider's host (`run.send_steps`). The resume document is never written; results live
   in the `StepPreview` only (button "Online: N issues", "(older version)"
   after an edit).
 - **Anonymizing** (`ats_online/anonymize.py`, `pii.py`, `standins.py`): every
@@ -580,10 +591,14 @@ endpoints: the declarative `generic_json` strategy was removed on purpose).
   (`test_anonymize.py::test_every_rule_on_every_field`). Dates are
   sent as typed by default. Emails keep the shape and a real TLD; phones keep `+`, the
   country code and separators; URLs keep the scheme, `www.` and public
-  platform hosts (`vocab.PLATFORM_HOSTS`). In free text, the resume's own
-  personal values (with their field's stand-ins) and patterns (email, URL,
-  domain, phone, handle) are replaced, and other capitalized words are
-  *suggested* (amber, "Anonymize") but sent as typed. On the review page
+  platform hosts (`vocab.PLATFORM_HOSTS`). In every free-text field
+  (summary, bullets, project text, languages) the resume's own personal
+  values are replaced (with their field's stand-ins). Only in the **summary**
+  (`pii.DETECT_IN`) are patterns (email, URL, domain, phone, handle) also
+  replaced and other capitalized words *suggested* (amber, "Anonymize") but
+  sent as typed; elsewhere nothing is picked by pattern or guess (the user's
+  decision, 2026-12-08), and the leak scan still flags the resume's own
+  values typed differently (a phone's digits). On the review page
   the user can also select words in any field ("Anonymize selection" or
   the right-click menu; `outgoing.whole_words` widens a partial selection):
   `Outgoing.anonymize_word` replaces them everywhere by the letter rule and
@@ -605,17 +620,22 @@ endpoints: the declarative `generic_json` strategy was removed on purpose).
   https://resume-parser.<region>/v1/resumes/parse`, only the PDF; region +
   API key, nothing to set up in Affinda's app; its v3 Documents API with
   workspaces was dropped on purpose), and Eden AI (upload → `universal-ai`
-  `ocr/resume_parser/<parser>` → delete, all to api.edenai.run). Account
+  `ocr/resume_parser/<parser>` → delete, all to api.edenai.run; the delete
+  also runs after a failed parse, and a failed delete is a note on the
+  result: the upload expires after a day anyway). Account
   settings (API key, region, parser) are on Settings →
   Online checker and live only in `~/.resumegen_ats_online.json`
   (`OnlineConfig.accounts`, 0600): never in the database, never sent except
-  to that provider's host. A ready Affinda account is a "Check online…"
-  provider (`OnlineConfig.builtin_providers`, strategy
-  `strategies/builtin.py`). The Resume Parser answers on all three regions'
-  hosts (checked without a key, 2026-12-08); only EU has parsed a resume.
-  Eden AI (three calls) is used only by `tools/online_trial.py`,
-  which sends the synthetic sample only, after the user types `send`.
-  Instructions: `docs/ats-online-trial.md`.
+  to that provider's host. A ready account is a "Check online…"
+  provider (`OnlineConfig.builtin_providers`, strategies in
+  `strategies/builtin.py`; Eden AI's is named after its parser, "Eden AI
+  (Affinda)"). The Resume Parser answers on all three regions' hosts
+  (checked without a key, 2026-12-08). Eden AI's reader
+  (`providers/edenai.py:read`) reads its standard resume schema, the same
+  for every parser (tried: affinda, extracta, klippa, openai); a current
+  job's end is "Present", empty or the day of the parse. `tools/online_trial.py`
+  sends the synthetic sample to either, after the user types `send`
+  (`docs/ats-online-trial.md`).
 - **Comparing a parser's reading** (`ats_online/compare.py`): the provider's
   JSON → `ats/parsed.py` `ParsedResume` (`providers/<id>.py:read`) →
   `compare_read(parsed, payload.truth, name)`: jobs lined up by
@@ -630,13 +650,15 @@ endpoints: the declarative `generic_json` strategy was removed on purpose).
   findings.
 - **Adding a provider**: its account fields in `accounts.py`, its requests and
   response reader (`read(body) -> ParsedResume`) in `providers/<id>.py`, a
-  strategy in `strategies/builtin.py` implementing `Strategy` (`sends`,
-  `validate_options`, `build_request`, `parse_response`, and `compare` for the
-  field table; no I/O) registered in `STRATEGIES`, and its ready account
-  turned into a `Provider` in `OnlineConfig.builtin_providers`. The provider
-  must answer the upload in the same response (one call) until multi-call
-  sends are approved. Tests with hand-written responses in
-  `tests/test_ats_online.py` (`tools/fake_ats_server.py` for loopback).
+  strategy in `strategies/builtin.py` (subclass `_Builtin`: `build_request`,
+  or `build_steps` for several calls, and `read`; no I/O) registered in
+  `STRATEGIES`, and its ready account turned into a `Provider` in
+  `OnlineConfig.builtin_providers`. Every call goes to the provider's own
+  host, exactly one carries the resume and is built before the review
+  (`run._steps` enforces both). A new provider, or new calls, need the
+  user's approval. Tests with hand-written responses in
+  `tests/test_ats_online.py` (`tools/fake_ats_server.py` for loopback:
+  `affinda_parser_body`, `edenai_parser_body`, `edenai_reply`).
 
 ---
 

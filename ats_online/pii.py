@@ -1,7 +1,7 @@
 """
 ats_online/pii.py
-Personal data inside free text: summary, bullets, project text, keywords,
-languages (docs/plans/ats-online.md §3.4). Qt-free, no I/O.
+Personal data inside free text: summary, bullets, project text, languages
+(the fields whose rule is FREE; docs/plans/ats-online.md §3.4). Qt-free, no I/O.
 
 1. Known values (replaced): every original structured value the anonymizer
    replaces (anonymize.py FIELD_RULES), plus an employer's / school's core name
@@ -9,13 +9,18 @@ languages (docs/plans/ats-online.md §3.4). Qt-free, no I/O.
    name, the email's local part and domain, each URL's host or handle.
    Matched case-insensitively at word boundaries, longest first, replaced
    the same way as in their field (the same stand-in words).
-2. Patterns (replaced): emails, URLs, bare domains (word.tld with a common
-   TLD, not a known term such as ASP.NET), phone numbers (7-15 digits with
-   the usual separators, not a range of years), @handles. Dates are kept.
-3. Suggestions (NOT replaced): capitalized words that do not start a
-   sentence and are neither the user's keywords, nor words of kept fields
+   In every free-text field.
+2. Patterns (replaced), in the summary only (DETECT_IN): emails, URLs, bare
+   domains (word.tld with a common TLD, not a known term such as ASP.NET),
+   phone numbers (7-15 digits with the usual separators, not a range of
+   years), @handles. Dates are kept.
+3. Suggestions (NOT replaced), in the summary only: capitalized words that do
+   not start a sentence and are neither the user's keywords, nor words of kept fields
    (job titles, degrees, languages), nor common terms (vocab.py). They may be
    names of people, clients or places; the review step offers to anonymize them.
+Elsewhere (bullets, project text, languages) nothing is picked by pattern or
+guess (the user's decision, 2026-12-08): the review page's "Anonymize
+selection" is the way to anonymize anything else.
 """
 
 from __future__ import annotations
@@ -54,6 +59,8 @@ DOMAIN = re.compile(r"(?<![\w@./-])[A-Za-z0-9-]+(?:\.[A-Za-z0-9-]+)*\.(?:"
                     + "|".join(TLDS) + r")(?:/[^\s<>\"'()\[\]]*)?(?![\w-])", re.I)
 PHONE = re.compile(r"(?<![\w+])\+?\(?\d[\d\s().\-–]{5,}\d(?!\w)")
 HANDLE = re.compile(r"(?<![\w@.])@[A-Za-z0-9_](?:[A-Za-z0-9_.]*[A-Za-z0-9_])?")
+# The section kinds whose free text is searched for patterns and suggestions.
+DETECT_IN = frozenset({"summary"})
 _TRAILING = ".,;:!?"
 _SENTENCE_END = ".!?:;•·-–—*\n"
 
@@ -151,9 +158,11 @@ class Scrubber:
         self._known_re = (re.compile(_W + "(?:" + "|".join(alternatives) + ")" + _E, re.I)
                           if alternatives else None)
 
-    def scrub(self, text: str, path: FieldPath) -> tuple[str, list[Span], list[Span]]:
-        """(new text, replaced spans, suggestions), positions in the new text."""
-        chosen = _non_overlapping(self._candidates(text))
+    def scrub(self, text: str, path: FieldPath, detect: bool = True
+              ) -> tuple[str, list[Span], list[Span]]:
+        """(new text, replaced spans, suggestions), positions in the new text.
+        ``detect``: also patterns and suggestions (else known values only)."""
+        chosen = _non_overlapping(self._candidates(text, detect))
         out, spans, pos, shift = [], [], 0, 0
         for start, end, _prio, kind, label, replace in chosen:
             new = replace(text[start:end])
@@ -164,9 +173,9 @@ class Scrubber:
             pos = end
         out.append(text[pos:])
         result = "".join(out)
-        return result, spans, self._suggestions(result, path, spans)
+        return result, spans, self._suggestions(result, path, spans) if detect else []
 
-    def _candidates(self, text: str) -> list[tuple]:
+    def _candidates(self, text: str, detect: bool = True) -> list[tuple]:
         cands: list[tuple] = []
 
         def add(pattern: re.Pattern | None, prio: int, kind: str, label: str,
@@ -189,6 +198,8 @@ class Scrubber:
                 if known is not None:
                     cands.append((m.start(), m.end(), 0, "known", known.label,
                                   lambda s, k=known: anonymize_value(s, k.kind, ctx)))
+        if not detect:
+            return cands
         add(EMAIL, 1, "pattern", "email", lambda s: anonymize_email(s, ctx))
         add(URL, 2, "pattern", "url", lambda s: anonymize_url(s, ctx), strip=True)
         add(DOMAIN, 3, "pattern", "domain", lambda s: anonymize_url(s, ctx),

@@ -49,7 +49,9 @@ from resume.render import render_full  # noqa: E402
 from resume.sample import sample_main  # noqa: E402
 from test_ats import NETWORK_MODULES, NoNetwork  # noqa: E402
 from test_anonymize import EDGE_CASES, edge_main, typical_main  # noqa: E402
-from tools.fake_ats_server import FakeAts, affinda_parser_body  # noqa: E402
+from tools.fake_ats_server import (  # noqa: E402
+    FakeAts, affinda_parser_body, edenai_parser_body, edenai_reply,
+)
 
 _app = QGuiApplication.instance() or QGuiApplication(sys.argv)
 AFFINDA = STRATEGIES["affinda"]
@@ -434,9 +436,13 @@ def test_accounts_saved_locally_and_validated() -> None:
         assert back.ready_accounts() == ["affinda", "edenai"]
         assert not back.is_active(), "the master switch is off"
         back.enabled = True
-        assert back.is_active() and [p.id for p in back.enabled_providers()] == ["affinda"]
+        assert back.is_active() and [p.id for p in back.enabled_providers()] == \
+            ["affinda", "edenai"]
         assert back.provider("affinda").url == \
             "https://resume-parser.eu1.affinda.com/v1/resumes/parse"
+        eden = back.provider("edenai")
+        assert eden.url == "https://api.edenai.run/v3/upload" and eden.host == "api.edenai.run"
+        assert eden.name == "Eden AI (Affinda)" and eden.options == {"model": "affinda"}
         assert C.url_problem(back.provider("affinda").url) is None
         # region and key are all it needs
         assert ACCOUNTS["affinda"].problems({"enabled": True, "region": "api.eu1.affinda.com",
@@ -623,6 +629,141 @@ def test_edenai_requests() -> None:
     for bad in (HttpResponse(401, (), b'{"detail": "no"}'), HttpResponse(200, (), b"{}"),
                 HttpResponse(200, (), b"<html>")):
         expect(StrategyError, steps[1].request, [bad])
+
+
+def test_edenai_read() -> None:
+    """Eden AI's standard resume schema -> ParsedResume; a failed parse raises."""
+    from datetime import date
+
+    _out, _pdf, _text, payload = outgoing_for("sample", 3)
+    body = edenai_parser_body(payload.truth)
+    parsed = edenai.read(body)
+    assert parsed.name == payload.truth.name.text and parsed.email == payload.truth.email.text
+    assert [j.ongoing for j in parsed.jobs] == [j.ongoing for j in payload.truth.jobs]
+    assert [j.start for j in parsed.jobs] == [j.start_ym for j in payload.truth.jobs]
+    # how parsers write a current job's end: "Present", nothing, the day of the parse
+    job = body["output"]["extracted_data"]["work_experience"]["entries"][0]
+    today = date(2026, 12, 8)
+    for end, ongoing in (("Present", True), (None, True), ("2026-12-08", True),
+                         ("2026-12-01T00:00:00", True), ("2022-02-01", False)):
+        job["end_date"] = end
+        assert edenai.read(body, today=today).jobs[0].ongoing is ongoing, end
+    job["start_date"] = None
+    job["end_date"] = None
+    assert edenai.read(body, today=today).jobs[0].ongoing is False, "no dates at all"
+    for bad in ({"detail": "Insufficient AI credit."}, {"status": "fail", "error": "x"},
+                {"status": "success", "output": {}}, [], None):
+        expect(ValueError, edenai.read, bad)
+    # damaged values are skipped, never a crash
+    damaged = {"status": "success", "output": {"extracted_data": {
+        "personal_infos": {"name": "x", "mails": [None, 3, " a@b.co "], "phones": "nope"},
+        "work_experience": {"entries": [None, {"start_date": 5, "title": ["x"]}]},
+        "education": [], "skills": [None, {"name": 7}, {"name": "Go"}]}}}
+    parsed = edenai.read(damaged)
+    assert parsed.email == "a@b.co" and parsed.phone is None and parsed.skills == ("Go",)
+    assert len(parsed.jobs) == 2 and parsed.jobs[1].title is None
+
+
+def _eden_provider(base: str) -> Provider:
+    cfg = _accounts_cfg()
+    cfg.enabled = True
+    return dataclasses.replace(cfg.provider("edenai"), url=base + edenai.UPLOAD_PATH)
+
+
+def test_edenai_builtin_end_to_end_loopback() -> None:
+    """A ready Eden AI account is a "Check online…" provider: three calls to
+    its host, only the upload carries the PDF (the one reviewed), the parse
+    and delete use the upload's file id; findings and table come back with
+    the real names."""
+    out, pdf, _text, payload = outgoing_for("sample", 3)
+    body = edenai_parser_body(payload.truth, org_suffix={1: " Remote"}, links=1)
+    with FakeAts(edenai_reply(body, file_id="file-eden-42")) as fake:
+        provider = _eden_provider(f"http://127.0.0.1:{fake.port}")
+        prepared = run.build_requests(payload, [provider])[0]
+        assert prepared.error == "", prepared.error
+        shown = prepared.shown()
+        assert [label for label, _r in shown] == ["upload the PDF (expires in 1 day)",
+                                                  "parse it", "delete the upload"]
+        assert shown[0][1] is prepared.request and pdf in prepared.request.body
+        assert edenai.PREVIEW_ID in shown[1][1].body.decode()
+        assert all(pdf not in r.body for _l, r in shown[1:]), "only the upload has the PDF"
+        found = leak.needles(out.anonymized)
+        for label, request in shown:
+            assert leak.scan_request(found, request, label, pdf) == [], label
+        checked = run.check_provider(prepared, payload, out.anonymized,
+                                     lambda r: T.send(r, T.CallBudget(1)))
+        got = fake.received
+        assert [g.path for g in got] == ["/v3/upload", "/v3/universal-ai", "/v3/upload/delete"]
+        assert got[0].body == prepared.request.body, "sent == reviewed"
+        assert json.loads(got[1].body) == {"model": "ocr/resume_parser/affinda",
+                                           "input": {"file": "file-eden-42"}}
+        assert json.loads(got[2].body) == {"file_ids": ["file-eden-42"]}
+        assert all(g.headers.get("Authorization") == "Bearer eden-secret-0123456789"
+                   for g in got)
+    assert checked.notes == ()
+    assert {f.rule_id for f in checked.report.findings} == {
+        "online:edenai:employer-read-with-extra-text", "online:edenai:link-not-read"}
+    messages = " ".join(f.message for f in checked.report.findings)
+    assert "'Sample Labs' as 'Sample Labs Remote'" in messages, messages
+    assert "Eden AI (Affinda) read" in messages, messages
+    rows = {(r.area, r.label, r.sent): r for r in checked.rows}
+    assert rows["Contact", "Name", "Alex Example"].read == "Alex Example"
+    assert rows["Experience", "Employer", "Sample Labs"].status == EXTRA
+
+
+def test_edenai_failures_delete_the_upload() -> None:
+    """A failed parse: the upload is still deleted, the error names the
+    status. A failed upload: nothing else is sent. A failed delete: the
+    result stands, with a note."""
+    out, _pdf, _text, payload = outgoing_for("sample", 3)
+    body = edenai_parser_body(payload.truth)
+    send = lambda r: T.send(r, T.CallBudget(1))  # noqa: E731
+    cases = (({"parse": 402}, ["/v3/upload", "/v3/universal-ai", "/v3/upload/delete"],
+              "HTTP 402"),
+             ({"upload": 401}, ["/v3/upload"], "HTTP 401"),
+             ({"delete": 500}, ["/v3/upload", "/v3/universal-ai", "/v3/upload/delete"], None))
+    for kw, paths, error in cases:
+        with FakeAts(edenai_reply(body, **kw)) as fake:
+            prepared = run.build_requests(payload, [_eden_provider(
+                f"http://127.0.0.1:{fake.port}")])[0]
+            if error:
+                e = expect(StrategyError, run.check_provider, prepared, payload,
+                           out.anonymized, send)
+                assert error in str(e), (kw, e)
+            else:
+                checked = run.check_provider(prepared, payload, out.anonymized, send)
+                assert checked.notes == ("delete the upload: HTTP 500",), checked.notes
+            assert [g.path for g in fake.received] == paths, (kw, fake.received)
+
+
+def test_calls_stay_on_the_provider_host() -> None:
+    """Every call of a check goes to the provider's host: a step elsewhere
+    disables the provider before the review; a request built later for
+    another host is refused, never sent."""
+    _out, _pdf, _text, payload = outgoing_for("sample", 3)
+    base = "https://api.edenai.run"
+    provider = _eden_provider(base)
+    prepared = run.build_requests(payload, [provider])[0]
+    assert prepared.error == "" and len(prepared.steps) == 3
+    elsewhere = dataclasses.replace(prepared.steps[1], preview=dataclasses.replace(
+        prepared.steps[1].preview, url="https://evil.example/v3/universal-ai"))
+    strategy = STRATEGIES["edenai"]
+    original = strategy.build_steps
+    try:
+        strategy.build_steps = lambda p, pl: [prepared.steps[0], elsewhere, prepared.steps[2]]
+        bad = run.build_requests(payload, [provider])[0]
+        assert bad.request is None and "evil.example is not api.edenai.run" in bad.error, bad
+    finally:
+        strategy.build_steps = original
+    sent = []
+    later = dataclasses.replace(prepared.steps[1], request=lambda done: dataclasses.replace(
+        prepared.steps[1].preview, url="https://evil.example/x"))
+    rigged = dataclasses.replace(prepared, steps=(prepared.steps[0], later, prepared.steps[2]))
+    ok = HttpResponse(200, (), b'{"file_id": "f"}')
+    e = expect(StrategyError, run.check_provider, rigged, payload, _out.anonymized,
+               lambda r: sent.append(r.url) or ok)
+    assert "refusing https://evil.example/x" in str(e)
+    assert sent == [f"{base}/v3/upload", f"{base}/v3/upload/delete"], sent
 
 
 def _trial_reply(got) -> tuple[int, list, bytes]:

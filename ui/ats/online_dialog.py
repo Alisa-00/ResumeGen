@@ -13,8 +13,15 @@ Privacy, in the order things happen:
   confirmation listing the hosts. Any edit clears the tick and the
   acknowledgements and rebuilds the requests.
 - Send: the request objects shown are the objects sent (frozen); nothing is
-  rebuilt after confirmation. One request per provider (transport.CallBudget).
-  The network module (ats_online/transport.py) is imported only here, at Send.
+  rebuilt after confirmation. Affinda: one request. Eden AI: the upload shown,
+  then the parse and delete calls shown with a placeholder for the upload's
+  file id (all to api.edenai.run, run.send_steps). One budgeted call per
+  request (transport.CallBudget). The network module
+  (ats_online/transport.py) is imported only here, at Send.
+- Template editor (``sample=True``): the synthetic sample resume, rendered
+  with the template being edited, is sent as it is (nothing personal to
+  anonymize); the leak scan looks for the user's library values in it (a
+  template that prints them itself). The same review, gate and confirmation.
 - Results: findings mapped back to the real resume. The anonymized copy and the
   original values the leak scan looked for live in this dialog only.
 
@@ -55,7 +62,44 @@ SENDS_LABEL = {"pdf": "PDF", "text": "text", "view": "structured data"}
 FIELD_MAX_HEIGHT = 140
 
 SendFn = Callable[[HttpRequest], HttpResponse]
-ConfirmFn = Callable[[QWidget, list[Provider]], bool]
+ConfirmFn = Callable[[QWidget, list[run.Prepared], str], bool]  # parent, calls, what is sent
+
+
+@dataclass(frozen=True)
+class Wording:
+    """The texts that differ between the resume editor and the template editor."""
+
+    title: str
+    intro: str
+    next_label: str
+    review_head: str
+    what: str  # "the anonymized resume" (confirmation)
+    done: str
+
+
+RESUME = Wording(
+    "Online ATS check",
+    "An anonymized copy of this resume is prepared first: names, places, employers and "
+    "schools are replaced by stand-ins of the same length, contact details by look-alikes; "
+    "dates and skills are kept. You review it, and can edit it, before anything is sent. "
+    "Nothing is sent until you press Send.",
+    "Next: prepare the anonymized copy",
+    "Review what will be sent. Green: anonymized. Amber: possibly a name, not anonymized. "
+    "Red: an original value still in the outgoing copy. Edits change only this copy, never "
+    "your resume.",
+    "the anonymized resume you reviewed",
+    "Done. Findings are about your real resume; Show takes you to the field.")
+SAMPLE = Wording(
+    "Online ATS check: template",
+    "The sample resume (Alex Example, made-up data) is rendered with this template, as "
+    "edited, and sent as it is: your own resume is not used. Your library's personal "
+    "values are searched for in what is sent, in case the template prints them itself. "
+    "You review it before anything is sent. Nothing is sent until you press Send.",
+    "Next: prepare the sample",
+    "Review what will be sent: the sample resume with this template. Red: a value from "
+    "your library found in it (the template prints it). Edits change only this copy.",
+    "the sample resume with this template",
+    "Done. Findings are about the sample resume with this template.")
 
 
 def network_send(request: HttpRequest) -> HttpResponse:
@@ -65,12 +109,20 @@ def network_send(request: HttpRequest) -> HttpResponse:
     return transport.send(request, transport.CallBudget(1))
 
 
-def ask_to_send(parent: QWidget, providers: list[Provider]) -> bool:
-    hosts = "\n".join(f"• {p.name} ({p.host})" for p in providers)
+def calls_text(prepared: run.Prepared) -> str:
+    n = len(prepared.steps)
+    if n <= 1:
+        return "one request"
+    return f"{n} requests: " + ", ".join(step.label for step in prepared.steps)
+
+
+def ask_to_send(parent: QWidget, prepared: list[run.Prepared], what: str) -> bool:
+    hosts = "\n".join(f"• {p.provider.name} ({p.provider.host}): {calls_text(p)}"
+                      for p in prepared)
     answer = QMessageBox.question(
-        parent, "Send the anonymized resume?",
-        f"The anonymized resume you reviewed will now be sent to:\n\n{hosts}\n\n"
-        "One request each, exactly as shown. Send?",
+        parent, "Send?",
+        f"{what[0].upper()}{what[1:]} will now be sent to:\n\n{hosts}\n\n"
+        "Exactly as shown. Send?",
         QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
         QMessageBox.StandardButton.No)
     return answer == QMessageBox.StandardButton.Yes
@@ -131,7 +183,9 @@ class _ReviewTask(QRunnable):
             payload = run.build_payload(json.loads(self.main_json), self.pdf, text)
             prepared = tuple(run.build_requests(payload, self.providers))
             hits = leak.scan(self.needles, pdf=self.pdf, text=text, requests=[
-                (p.provider.name, p.request) for p in prepared if p.request is not None])
+                (f"{p.provider.name} · {label}" if len(p.steps) > 1 else p.provider.name,
+                 request) for p in prepared if p.request is not None
+                for label, request in p.shown()])
             _emit(self.sigs.done, ReviewState(self.main_json, payload, prepared, tuple(hits)))
         except Exception as e:  # noqa: BLE001 - shown on the review page, blocks Send
             _emit(self.sigs.done, f"{type(e).__name__}: {e}")
@@ -274,9 +328,13 @@ class OnlineCheckDialog(QDialog):
                  results: list | None = None, send: SendFn | None = None,
                  confirm: ConfirmFn | None = None, rng: random.Random | None = None,
                  keyword_library: tuple[str, ...] = (),
-                 remember: Callable[[list[str], bool], None] | None = save_selection):
+                 remember: Callable[[list[str], bool], None] | None = save_selection,
+                 sample: bool = False, library_main: dict | None = None):
         super().__init__(parent)
-        self.setWindowTitle("Online ATS check")
+        self.sample = sample
+        self._library_main = library_main  # sample: the leak scan's values
+        self.wording = SAMPLE if sample else RESUME
+        self.setWindowTitle(self.wording.title)
         self.resize(1500, 1000)
         self._main = main  # read only: prepare() anonymizes a deep copy
         self._config = config
@@ -311,11 +369,7 @@ class OnlineCheckDialog(QDialog):
         page = QWidget()
         lay = QVBoxLayout(page)
         lay.addWidget(section_title("Check online"))
-        info = QLabel("An anonymized copy of this resume is prepared first: names, places, "
-                      "employers and schools are replaced by stand-ins of the same length, "
-                      "contact details by look-alikes; dates and skills are kept. You review "
-                      "it, and can edit it, before anything is sent. Nothing is sent until "
-                      "you press Send.")
+        info = QLabel(self.wording.intro)
         info.setWordWrap(True)
         lay.addWidget(info)
         self._choices: list[tuple[QCheckBox, Provider]] = []
@@ -347,7 +401,7 @@ class OnlineCheckDialog(QDialog):
         row.addStretch()
         cancel = QPushButton("Cancel")
         cancel.clicked.connect(self.reject)
-        self.next_btn = primary_btn("Next: prepare the anonymized copy")
+        self.next_btn = primary_btn(self.wording.next_label)
         self.next_btn.clicked.connect(self.start_review)
         row.addWidget(cancel)
         row.addWidget(self.next_btn)
@@ -393,9 +447,13 @@ class OnlineCheckDialog(QDialog):
         if self._remember is not None:
             self._remember([p.id for p in self._providers], self.all_box.isChecked())
         try:
-            self.outgoing = run.prepare(self._main, rng=self._rng,
-                                        keyword_library=self._keyword_library,
-                                        rules=self._config.field_rules)
+            if self.sample:
+                self.outgoing = run.prepare_sample(self._main, self._library_main,
+                                                   rules=self._config.field_rules)
+            else:
+                self.outgoing = run.prepare(self._main, rng=self._rng,
+                                            keyword_library=self._keyword_library,
+                                            rules=self._config.field_rules)
         except AnonymizeError as e:
             self._choose_status.setText(f"The resume could not be anonymized safely: {e}")
             return
@@ -411,9 +469,7 @@ class OnlineCheckDialog(QDialog):
     def _build_review(self) -> None:
         page = QWidget()
         lay = QVBoxLayout(page)
-        head = QLabel("Review what will be sent. Green: anonymized. Amber: possibly a name, not "
-                      "anonymized. Red: an original value still in the outgoing copy. Edits change "
-                      "only this copy, never your resume.")
+        head = QLabel(self.wording.review_head)
         head.setWordWrap(True)
         lay.addWidget(head)
         vsplit = QSplitter(Qt.Orientation.Vertical)
@@ -563,29 +619,39 @@ class OnlineCheckDialog(QDialog):
         box = QFrame()
         box.setFrameShape(QFrame.Shape.StyledPanel)
         lay = QVBoxLayout(box)
-        title = QLabel(f"<b>{_esc(prepared.provider.name)}</b>")
+        title = QLabel(f"<b>{_esc(prepared.provider.name)}</b> — {_esc(calls_text(prepared))}")
         lay.addWidget(title)
-        req = prepared.request
-        if req is None:
+        if prepared.request is None:
             lay.addWidget(_note(f"Cannot build the request: {prepared.error}. Go back and "
                                 "deselect this provider, or fix it in Settings.", "#f38ba8"))
             return box
-        lines = [f"{req.method} {req.url}",
-                 *(f"{n}: {v}" for n, v in req.shown_headers()),
-                 *(f"part '{p.name}': {p.content_type}, {p.size:,} bytes" for p in req.parts),
-                 f"body: {len(req.body):,} bytes, SHA-256 {req.short_hash}…"]
-        detail = QLabel("\n".join(lines))
-        detail.setTextFormat(Qt.TextFormat.PlainText)
-        detail.setTextInteractionFlags(Qt.TextInteractionFlag.TextSelectableByMouse)
-        detail.setStyleSheet("font-family: monospace; font-size: 15px;")
-        lay.addWidget(detail)
-        for part in req.parts:
-            if part.preview:
-                view = QPushButton(f"View '{part.name}'")
-                view.clicked.connect(lambda _=False, p=part: _show_text(self, p.name, p.preview))
-                lay.addWidget(view, 0, Qt.AlignmentFlag.AlignLeft)
-            elif part.content_type == "application/pdf":
-                lay.addWidget(_note(f"'{part.name}' is the PDF shown above."))
+        several = len(prepared.steps) > 1
+        for index, step in enumerate(prepared.steps, 1):
+            req = step.shown()
+            if several:
+                later = "" if isinstance(step.request, HttpRequest) else \
+                    " (built from the upload's response: its file id replaces the placeholder)"
+                lay.addWidget(_note(f"{index}. {step.label}{later}"
+                                    + (" — also after a failure" if step.cleanup else ""),
+                                    "#cdd6f4"))
+            lines = [f"{req.method} {req.url}",
+                     *(f"{name}: {value}" for name, value in req.shown_headers()),
+                     *(f"part '{part.name}': {part.content_type}, {part.size:,} bytes"
+                       for part in req.parts),
+                     f"body: {len(req.body):,} bytes, SHA-256 {req.short_hash}…"]
+            detail = QLabel("\n".join(lines))
+            detail.setTextFormat(Qt.TextFormat.PlainText)
+            detail.setTextInteractionFlags(Qt.TextInteractionFlag.TextSelectableByMouse)
+            detail.setStyleSheet("font-family: monospace; font-size: 15px;")
+            lay.addWidget(detail)
+            for part in req.parts:
+                if part.preview:
+                    view = QPushButton(f"View '{part.name}'")
+                    view.clicked.connect(
+                        lambda _=False, p=part: _show_text(self, p.name, p.preview))
+                    lay.addWidget(view, 0, Qt.AlignmentFlag.AlignLeft)
+                elif part.content_type == "application/pdf":
+                    lay.addWidget(_note(f"'{part.name}' is the PDF shown above."))
         return box
 
     def _hit_row(self, hit: leak.Hit) -> QWidget:
@@ -654,14 +720,14 @@ class OnlineCheckDialog(QDialog):
         self.send_btn.setText(f"Send to {n} provider{'s' if n != 1 else ''}")
         self.send_btn.setEnabled(not problems)
         self.send_status.setText(problems[0] if problems else
-                                 "Ready: Send uploads exactly what is shown here.")
+                                 "Ready: Send sends exactly what is shown here.")
 
     def send(self) -> bool:
         """Send the reviewed requests (after one more confirmation)."""
         if self.send_problems() or self.sent:
             return False
         review = self.review
-        if not self._confirm(self, list(self._providers)):
+        if not self._confirm(self, list(review.prepared), self.wording.what):
             return False
         if self.review is not review or self.send_problems():
             return False  # changed while the confirmation was open
@@ -724,15 +790,16 @@ class OnlineCheckDialog(QDialog):
         self.results[provider_id] = (provider, result)
         self._show_result(provider, result, f"done in {seconds:.1f} s")
         if len(self.results) == len(self.sent):
-            self._results_status.setText("Done. Findings are about your real resume; Show "
-                                         "takes you to the field.")
+            self._results_status.setText(self.wording.done)
             self._drop_outgoing()  # the anonymized copy and needles are no longer needed
             self.results_ready.emit([self.results[p.provider.id] for p in self.sent])
 
     def _show_result(self, provider: Provider, result: object, status: str) -> None:
         title, panel, table = self._panels[provider.id]
         if isinstance(result, run.Checked):
-            title.setText(f"<b>{_esc(provider.name)}</b> — {_esc(status)}")
+            notes = "".join(f"<br><span style='color:#f9e2af'>{_esc(n)}</span>"
+                            for n in result.notes)
+            title.setText(f"<b>{_esc(provider.name)}</b> — {_esc(status)}{notes}")
             table.set_rows(result.rows)
             table.setVisible(bool(result.rows))
             panel.set_report(result.report)
