@@ -145,6 +145,29 @@ def test_wal_content_copied_and_wal_left_alone() -> None:
         app.close()
 
 
+def test_packages_found_through_home_stay_visible() -> None:
+    """A package installed per user (found through HOME, like pip --user) is
+    still importable by the app in the sandbox, where HOME is elsewhere."""
+    import site
+    with tempfile.TemporaryDirectory() as tmp:
+        tmp = Path(tmp)
+        home, _db = fake_real_home(tmp)
+        mods = tmp / "realhome-site-packages"
+        mods.mkdir()
+        (mods / "only_in_real_home.py").write_text("VALUE = 42\n")
+        sys.path.append(str(mods))
+        try:
+            S.setup(tmp / "sb", home, None, copy_online=False)
+            code = "import only_in_real_home as m, os; assert m.VALUE == 42; print(os.environ['HOME'])"
+            assert S.run(tmp / "sb", ["-c", code]) == 0
+            env = S.sandbox_env(tmp / "sb")
+            assert env["HOME"] != str(Path.home())
+            if site.ENABLE_USER_SITE is not False and "PYTHONUSERBASE" not in os.environ:
+                assert env["PYTHONUSERBASE"] == site.getuserbase(), "the real per-user folder"
+        finally:
+            sys.path.remove(str(mods))
+
+
 def main() -> int:
     tests = [v for k, v in globals().items() if k.startswith("test_") and callable(v)]
     failed = 0

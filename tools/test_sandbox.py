@@ -42,6 +42,7 @@ import hashlib
 import json
 import os
 import shutil
+import site
 import sqlite3
 import subprocess
 import sys
@@ -208,7 +209,23 @@ def sandbox_env(sandbox: Path) -> dict[str, str]:
                XDG_CACHE_HOME=str(sandbox / "cache"), RESUMEGEN_TEST_SANDBOX=str(sandbox))
     if "XAUTHORITY" not in env and (real_home / ".Xauthority").is_file():
         env["XAUTHORITY"] = str(real_home / ".Xauthority")  # X11 display access
+    env.update(python_paths())
     return env
+
+
+def python_paths() -> dict[str, str]:
+    """The installed packages this Python sees now, under the real HOME.
+    Python finds per-user packages (pip install --user) through HOME; with
+    HOME in the sandbox they'd vanish (e.g. "No module named 'typst'"). So
+    the per-user package folder is named explicitly (PYTHONUSERBASE, which
+    also runs its .pth files), and this process's module search path is
+    passed on (PYTHONPATH). Only where code is found: no data, no settings."""
+    here = Path(__file__).resolve().parent
+    search = [str(REPO)] + [p for p in sys.path if p and Path(p).resolve() != here]
+    out = {"PYTHONPATH": os.pathsep.join(dict.fromkeys(search))}
+    if "PYTHONUSERBASE" not in os.environ and site.ENABLE_USER_SITE is not False:
+        out["PYTHONUSERBASE"] = site.getuserbase()
+    return out
 
 
 # Asks the app's own code where it reads and writes, inside the sandbox env.
@@ -232,7 +249,12 @@ def verify_paths(sandbox: Path) -> dict:
     out = subprocess.run([sys.executable, "-c", _PROBE], cwd=REPO, env=sandbox_env(sandbox),
                          capture_output=True, text=True, timeout=120)
     if out.returncode != 0:
-        raise SandboxError(f"Path check failed:\n{out.stderr[-2000:]}")
+        hint = ""
+        if "ModuleNotFoundError" in out.stderr:
+            hint = (f"\nPython ({sys.executable}) can't find a package with HOME in the "
+                    "sandbox. Does `uv run python main.py` work from this folder? "
+                    f"Packages it was told about: PYTHONUSERBASE={python_paths().get('PYTHONUSERBASE')}")
+        raise SandboxError(f"Path check failed:\n{out.stderr[-2000:]}{hint}")
     paths = json.loads(out.stdout.strip().splitlines()[-1])
     problems = [f"{key}: {paths[key]} is outside the sandbox"
                 for key in ("db", "sync", "online", "cache")
