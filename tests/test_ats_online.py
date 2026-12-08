@@ -182,7 +182,10 @@ def test_url_rules_and_old_custom_providers_ignored() -> None:
         assert cfg.last_selection == ["affinda"]
         cfg.save(path)
         assert set(json.loads(path.read_text())) == {"enabled", "accounts", "field_rules",
-                                                     "last_selection"}
+                                                     "last_selection", "select_all"}
+        for value, expected in ((True, True), ("yes", False), (1, False), (None, False)):
+            path.write_text(json.dumps({"select_all": value}))
+            assert OnlineConfig.load(path).select_all is expected, value
 
 
 def test_field_rules_saved_locally_as_changes() -> None:

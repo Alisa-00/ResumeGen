@@ -12,6 +12,7 @@ Run:  uv run python tests/test_ats_online_ui.py
 
 from __future__ import annotations
 
+import dataclasses
 import json
 import os
 import stat
@@ -339,6 +340,76 @@ def test_anonymizer_settings_used_by_the_review() -> None:
     assert contact["location"] and contact["location"] in json.dumps(sent), "sent as typed"
     sent_exp = find_section(sent, "experience")["items"][0]["position_name"]
     assert sent_exp != title and _letter_shape(sent_exp) == _letter_shape(title)
+    dlg.close()
+    step.deleteLater()
+    unconfigure()
+
+
+class _TwoProviders(OnlineConfig):
+    """Affinda plus a second ready provider (only Affinda can be set up today)."""
+
+    def enabled_providers(self):
+        affinda = super().enabled_providers()[0]
+        return [affinda, dataclasses.replace(affinda, id="second", name="Second parser")]
+
+
+def _two_provider_dialog(cfg: _TwoProviders, remembered: list):
+    from resume.sample import sample_main
+    return OnlineCheckDialog(sample_main(), cfg, send=Recorder(), confirm=lambda *_a: True,
+                             remember=lambda ids, all_: remembered.append((ids, all_)))
+
+
+def test_run_all_online_checks() -> None:
+    """"Run all online checks" ticks and greys out every provider; unticked,
+    the providers are picked one by one. Both choices are remembered."""
+    accounts = {"affinda": {"enabled": True, "region": "api.eu1.affinda.com",
+                            "api_key": AFFINDA_KEY}}
+    remembered: list = []
+    dlg = _two_provider_dialog(_TwoProviders(True, [], accounts), remembered)
+    boxes = [box for box, _p in dlg._choices]
+    assert "2 providers set up" in dlg.all_box.text()
+    assert dlg.all_box.isChecked(), "nothing remembered: all"
+    assert all(b.isChecked() and not b.isEnabled() for b in boxes)
+    assert [p.id for p in dlg.chosen()] == ["affinda", "second"] and dlg.next_btn.isEnabled()
+    dlg.select_all(False)
+    assert all(b.isEnabled() for b in boxes)
+    dlg.select(["second"])
+    assert not dlg.all_box.isChecked() and [p.id for p in dlg.chosen()] == ["second"]
+    dlg.select_all(True)
+    assert [p.id for p in dlg.chosen()] == ["affinda", "second"]
+    dlg.select_all(False)
+    assert [p.id for p in dlg.chosen()] == ["second"], "the picks before 'all' come back"
+    dlg.select([])
+    assert not dlg.next_btn.isEnabled()
+    dlg.select(["affinda"])
+    dlg.start_review()
+    assert remembered[-1] == (["affinda"], False) and [p.id for p in dlg._providers] == ["affinda"]
+    dlg.close()
+
+    dlg = _two_provider_dialog(_TwoProviders(True, ["second"], accounts), remembered)
+    assert not dlg.all_box.isChecked() and [p.id for p in dlg.chosen()] == ["second"]
+    dlg.select_all()
+    dlg.start_review()
+    assert remembered[-1] == (["affinda", "second"], True)
+    dlg.close()
+    dlg = _two_provider_dialog(_TwoProviders(True, ["second"], accounts, select_all=True),
+                               remembered)
+    assert dlg.all_box.isChecked() and len(dlg.chosen()) == 2, "all, remembered"
+    dlg.close()
+
+
+def test_run_all_remembered_in_the_config_file() -> None:
+    from ui.ats.online_dialog import save_selection
+    configure()
+    save_selection(["affinda"], True)
+    cfg = OnlineConfig.load()
+    assert cfg.select_all and json.loads(C.CONFIG_PATH.read_text())["select_all"] is True
+    save_selection(["affinda"], False)
+    cfg = OnlineConfig.load()
+    assert not cfg.select_all and cfg.last_selection == ["affinda"]
+    step = new_step()
+    dlg = open_review(step)
+    assert dlg.page() == "review" and not dlg.all_box.isChecked()
     dlg.close()
     step.deleteLater()
     unconfigure()

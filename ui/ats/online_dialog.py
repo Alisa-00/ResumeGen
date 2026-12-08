@@ -76,9 +76,12 @@ def ask_to_send(parent: QWidget, providers: list[Provider]) -> bool:
     return answer == QMessageBox.StandardButton.Yes
 
 
-def save_selection(ids: list[str]) -> None:
+def save_selection(ids: list[str], select_all: bool = False) -> None:
+    """Remember the providers picked (or "Run all online checks") for next time."""
     cfg = OnlineConfig.load()
-    cfg.last_selection = ids
+    cfg.select_all = select_all
+    if not select_all:
+        cfg.last_selection = ids
     try:
         cfg.save()
     except (OSError, ValueError):
@@ -271,7 +274,7 @@ class OnlineCheckDialog(QDialog):
                  results: list | None = None, send: SendFn | None = None,
                  confirm: ConfirmFn | None = None, rng: random.Random | None = None,
                  keyword_library: tuple[str, ...] = (),
-                 remember: Callable[[list[str]], None] | None = save_selection):
+                 remember: Callable[[list[str], bool], None] | None = save_selection):
         super().__init__(parent)
         self.setWindowTitle("Online ATS check")
         self.resize(1500, 1000)
@@ -317,15 +320,24 @@ class OnlineCheckDialog(QDialog):
         lay.addWidget(info)
         self._choices: list[tuple[QCheckBox, Provider]] = []
         remembered = set(self._config.last_selection)
-        for provider in self._config.enabled_providers():
+        ready = self._config.enabled_providers()
+        self.all_box = QCheckBox(f"Run all online checks  ({len(ready)} provider"
+                                 f"{'s' if len(ready) != 1 else ''} set up)")
+        self.all_box.setToolTip("Every provider set up in Settings → Online checker, "
+                                "including ones you add later. Untick to pick providers.")
+        lay.addWidget(self.all_box)
+        for provider in ready:
             strategy = STRATEGIES.get(provider.strategy)
             sends = sorted(strategy.sends(provider.options)) if strategy else []
             box = QCheckBox(f"{provider.name}  ({provider.host}; receives "
                             f"{', '.join(SENDS_LABEL[s] for s in sends) or 'nothing'})")
             box.setChecked(provider.id in remembered or not remembered)
             box.toggled.connect(self._update_next)
+            box.setContentsMargins(24, 0, 0, 0)
             lay.addWidget(box)
             self._choices.append((box, provider))
+        self._picked = {p.id for box, p in self._choices if box.isChecked()}
+        self.all_box.setChecked(self._config.select_all or not remembered)
         self._choose_status = QLabel("")
         self._choose_status.setWordWrap(True)
         self._choose_status.setStyleSheet("color: #f38ba8;")
@@ -341,22 +353,45 @@ class OnlineCheckDialog(QDialog):
         row.addWidget(self.next_btn)
         lay.addLayout(row)
         self._stack.addWidget(page)
+        self._apply_all(self.all_box.isChecked())
+        self.all_box.toggled.connect(self._apply_all)
+
+    def _apply_all(self, on: bool) -> None:
+        """All: every provider ticked and greyed out; off: back to the picks
+        made before (the individual boxes are enabled again)."""
+        if on and self._choices and all(box.isEnabled() for box, _p in self._choices):
+            self._picked = {p.id for box, p in self._choices if box.isChecked()}
+        for box, provider in self._choices:
+            box.blockSignals(True)
+            box.setChecked(on or provider.id in self._picked)
+            box.setEnabled(not on)
+            box.blockSignals(False)
         self._update_next()
 
     def _update_next(self) -> None:
         self.next_btn.setEnabled(any(box.isChecked() for box, _p in self._choices))
 
     def select(self, provider_ids: list[str]) -> None:
+        """Pick these providers (and not "Run all online checks")."""
+        self.all_box.setChecked(False)
         for box, provider in self._choices:
             box.setChecked(provider.id in provider_ids)
 
+    def select_all(self, on: bool = True) -> None:
+        self.all_box.setChecked(on)
+
+    def chosen(self) -> list[Provider]:
+        if self.all_box.isChecked():
+            return [p for _box, p in self._choices]
+        return [p for box, p in self._choices if box.isChecked()]
+
     def start_review(self) -> None:
         """Anonymize the resume (nothing is sent) and show the review page."""
-        self._providers = [p for box, p in self._choices if box.isChecked()]
+        self._providers = self.chosen()
         if not self._providers:
             return
         if self._remember is not None:
-            self._remember([p.id for p in self._providers])
+            self._remember([p.id for p in self._providers], self.all_box.isChecked())
         try:
             self.outgoing = run.prepare(self._main, rng=self._rng,
                                         keyword_library=self._keyword_library,

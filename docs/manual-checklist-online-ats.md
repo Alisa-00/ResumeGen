@@ -127,7 +127,17 @@ It only exists in the copy.
       made-up field, then reopen Settings: both are ignored and the defaults
       shown. The next Save drops them.
 
-## 4. The review page: the anonymized copy
+## 4. Choosing providers, then the review page: the anonymized copy
+
+- [ ] 4.0a Check online: the first box is **Run all online checks (N
+      provider(s) set up)**. The first time, it is ticked, and every provider
+      below it is ticked and greyed out.
+- [ ] 4.0b Untick it: the providers can be ticked one by one, and Next is
+      disabled with none ticked. Tick it again: all are ticked; untick: your
+      own picks come back.
+- [ ] 4.0c Your choice is remembered: close the dialog and open Check online
+      again (after Next once). "Run all" or your picks are as you left them.
+      The config file has `"select_all": true / false`.
 
 Check online → **Next: prepare the anonymized copy**. Use a real application.
 

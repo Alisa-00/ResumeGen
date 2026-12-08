@@ -533,6 +533,10 @@ endpoints: the declarative `generic_json` strategy was removed on purpose).
   Tests reach loopback servers only. **Any new call needs the user's
   approval.**
 - **Flow** (`ui/ats/online_dialog.py`): Choose (providers) → Review → Results.
+  Choose offers "Run all online checks" (every ready provider, also ones set
+  up later; the individual boxes ticked and greyed out) or a pick of
+  providers; both are remembered (`OnlineConfig.select_all` /
+  `last_selection`; nothing remembered = all).
   Review anonymizes a deep copy of `main` (`run.prepare`), renders it with the
   resume's own template (`RenderLoop(check=False)`), extracts its text, builds
   each provider's frozen `HttpRequest` and runs the leak scan on a worker.

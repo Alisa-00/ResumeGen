@@ -94,6 +94,8 @@ class OnlineConfig:
     last_selection: list[str] = field(default_factory=list)
     accounts: dict[str, dict] = field(default_factory=dict)  # built-in, by provider id
     field_rules: dict[str, dict[str, str]] = field(default_factory=dict)  # changes only
+    # "Run all online checks": every ready provider, also ones set up later.
+    select_all: bool = False
     problems: list[str] = field(default_factory=list, compare=False)  # from load
 
     def account(self, provider_id: str) -> dict:
@@ -159,6 +161,7 @@ class OnlineConfig:
                     cfg.problems.append(f"{spec.name} turned off: {problems[0]}")
         if isinstance(data.get("field_rules"), dict):
             cfg.field_rules = rule_changes(data["field_rules"])
+        cfg.select_all = data.get("select_all") is True
         selection = data.get("last_selection")
         if isinstance(selection, list):
             cfg.last_selection = [s for s in selection if isinstance(s, str) and s in ACCOUNTS]
@@ -178,7 +181,8 @@ class OnlineConfig:
         path = path or CONFIG_PATH
         data = {"enabled": self.enabled, "accounts": accounts,
                 "field_rules": rule_changes(self.field_rules),
-                "last_selection": [s for s in self.last_selection if s in ACCOUNTS]}
+                "last_selection": [s for s in self.last_selection if s in ACCOUNTS],
+                "select_all": self.select_all}
         tmp = path.with_suffix(path.suffix + ".tmp")
         # API keys: created owner-only, so the file is never readable by others.
         fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
